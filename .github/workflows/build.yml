@@ -163,6 +163,8 @@ jobs:
           TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           ls -l release
+          # Never publish a release without both installers.
+          ls release/*.pkg release/*Setup.exe > /dev/null || { echo "Installer missing from the release files"; exit 1; }
           case "$TAG" in v[0-9]*) ;; *) echo "Release tag must look like v1.2.0, got '$TAG'"; exit 1 ;; esac
           notes="**Easiest install:** Mac: download the .pkg and open it (first time: if macOS says it can't check the developer, open System Settings > Privacy & Security, scroll down and click Open Anyway). Windows: download the Setup .exe and run it (if SmartScreen appears, click More info > Run anyway). Then restart your music app. The zips contain the same plugins for manual installation. New to Master Blaster? Read the user guide: https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/USER_GUIDE.md"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
