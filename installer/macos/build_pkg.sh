@@ -15,8 +15,12 @@ ditto "$ART/VST3/Master Blaster.vst3" "$ROOT/Library/Audio/Plug-Ins/VST3/Master 
 pkgbuild --analyze --root "$ROOT" "$WORK/components.plist"
 count=$(/usr/libexec/PlistBuddy -c "Print" "$WORK/components.plist" | grep -c "RootRelativeBundlePath" || true)
 for ((i = 0; i < count; i++)); do
-  /usr/libexec/PlistBuddy -c "Set :$i:BundleIsRelocatable false" "$WORK/components.plist"
+  # pkgbuild only writes this key for some bundle types (not for plugin bundles), so add it rather than set it.
+  /usr/libexec/PlistBuddy -c "Delete :$i:BundleIsRelocatable" "$WORK/components.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :$i:BundleIsRelocatable bool false" "$WORK/components.plist"
 done
+
+echo "Component list:"; /usr/libexec/PlistBuddy -c "Print" "$WORK/components.plist"
 
 pkgbuild --root "$ROOT" --component-plist "$WORK/components.plist" \
          --scripts "$HERE/scripts" \
