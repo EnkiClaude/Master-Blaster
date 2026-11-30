@@ -125,7 +125,8 @@ jobs:
           else
             (cd dist && zip -qr "../release/$name" .)
           fi
-          if [ -d installers ]; then cp installers/*.pkg installers/*.exe release/ 2>/dev/null || true; fi
+          shopt -s nullglob
+          for f in installers/*.pkg installers/*.exe; do cp "$f" release/; done
           ls -l release
 
       - uses: actions/upload-artifact@v4
