@@ -67,6 +67,13 @@ public:
     static constexpr int historySize = 600;
     void readHistory (float* shortTerm, float* momentary, int num) const; // oldest first
 
+    // Stereo output feed for the vectorscope (most recent `num` frames).
+    static constexpr int scopeSize = 1 << 13;
+    void readScope (float* left, float* right, int num) const;
+
+    // Match EQ: fit the ten bands to a target difference curve (dB, on any frequency grid) and switch Match EQ on.
+    void applyMatchCurve (const std::vector<double>& freqs, const std::vector<double>& diffDb);
+
     // ---- Analyzer feed: mono output samples, lock-free single producer ---
     static constexpr int analyzerSize = 1 << 15;
     void readAnalyzer (float* dest, int num) const; // the most recent `num` samples
@@ -87,7 +94,9 @@ public:
 
 private:
     template <typename T> void process (juce::AudioBuffer<T>& buffer);
-    void applyValues (const std::map<juce::String, float>& values, bool resetOthers);
+    // resetOthers: parameters missing from `values` go to their defaults, except the learned
+    // Match EQ (a factory preset shouldn't throw away a match you just learned).
+    void applyValues (const std::map<juce::String, float>& values, bool resetOthers, bool keepMatch = false);
     std::map<juce::String, float> currentValues() const;
     juce::ValueTree snapshotsToTree() const;
     void snapshotsFromTree (const juce::ValueTree&);
@@ -99,6 +108,8 @@ private:
     std::atomic<uint32_t> analyzerWrite { 0 };
     std::array<float, historySize> histShort {}, histMomentary {};
     std::atomic<uint32_t> histWrite { 0 };
+    std::vector<float> scopeL = std::vector<float> ((size_t) scopeSize, 0.0f), scopeR = std::vector<float> ((size_t) scopeSize, 0.0f);
+    std::atomic<uint32_t> scopeWrite { 0 };
     long long lastLoudnessBlock = 0;
 
     mbp::ParamReader reader;

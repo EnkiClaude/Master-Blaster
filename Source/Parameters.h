@@ -87,6 +87,15 @@ inline APVTS::ParameterLayout createLayout()
     fl ("highShelfDb", "High Shelf Gain", { -12.0f, 12.0f, 0.01f }, 0.0f, "dB");
     ch ("eqMode", "EQ Mode", msChoices, 0);
 
+    bo ("matchOn", "Match EQ On", false);
+    fl ("matchAmount", "Match Amount", { 0.0f, 100.0f, 0.1f }, 50.0f, "%");
+    for (int b = 0; b < mb::MatchEq::kBands; ++b)
+    {
+        const auto hz = mb::MatchEq::centres[(size_t) b];
+        const String label = hz >= 1000.0 ? String (hz / 1000.0, hz >= 10000.0 ? 0 : 0) + "k" : String ((int) hz);
+        fl ("match" + String (b), "Match " + label + " Hz", { -6.0f, 6.0f, 0.01f }, 0.0f, "dB");
+    }
+
     bo ("stereoOn", "Stereo On", true);
     fl ("width", "Stereo Width", { 0.0f, 200.0f, 0.1f }, 100.0f, "%");
     bo ("monoBassOn", "Mono Bass On", true);
@@ -183,6 +192,8 @@ public:
             dynThresh[(size_t) b] = r ("dyn" + juce::String (b) + "Thresh");
             dynRange[(size_t) b] = r ("dyn" + juce::String (b) + "Range");
         }
+        matchOn = r ("matchOn"); matchAmount = r ("matchAmount");
+        for (int i = 0; i < mb::MatchEq::kBands; ++i) matchGain[(size_t) i] = r ("match" + juce::String (i));
         compAutoRel = r ("compAutoRel"); compAutoMakeup = r ("compAutoMakeup");
         stereoOn = r ("stereoOn"); width = r ("width"); monoBassOn = r ("monoBassOn"); monoBassHz = r ("monoBassHz");
         mbOn = r ("mbOn"); xoverLow = r ("xoverLow"); xoverHigh = r ("xoverHigh");
@@ -220,6 +231,8 @@ public:
             p.dynHz[i] = g (dynHz[i]); p.dynQ[i] = g (dynQ[i]);
             p.dynThreshDb[i] = g (dynThresh[i]); p.dynRangeDb[i] = g (dynRange[i]);
         }
+        p.matchOn = b (matchOn); p.matchAmount = g (matchAmount) * 0.01;
+        for (size_t i = 0; i < (size_t) mb::MatchEq::kBands; ++i) p.matchGainsDb[i] = g (matchGain[i]);
         p.compAutoRelease = b (compAutoRel); p.compAutoMakeup = b (compAutoMakeup);
         p.stereoOn = b (stereoOn); p.width = g (width) * 0.01; p.monoBassOn = b (monoBassOn); p.monoBassHz = g (monoBassHz);
         p.mbOn = b (mbOn); p.xoverLowHz = g (xoverLow); p.xoverHighHz = g (xoverHigh);
@@ -248,7 +261,8 @@ private:
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
-    P clipOn, clipLevel, clipSoft;
+    P clipOn, clipLevel, clipSoft, matchOn, matchAmount;
+    std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
     std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {};
 };
@@ -267,6 +281,8 @@ inline juce::String tooltipFor (const juce::String& id)
         { "highMidQ", "High-mid bell width." },
         { "highShelfHz", "Air shelf corner frequency." }, { "highShelfDb", "Air shelf gain. Matched-response design: accurate right up to 20 kHz." },
         { "eqMode", "Apply the four EQ bands to both channels (Stereo), the centre only (Mid) or the sides only (Side). The low cut is always stereo." },
+        { "matchOn", "Match EQ on/off: ten broad bands that move your tonal balance towards the reference track. Load a reference in the analyzer, play your mix, then press Learn." },
+        { "matchAmount", "How much of the learned correction to apply. 30-60 % usually sounds most natural." },
         { "stereoOn", "Stereo section on/off." }, { "width", "Side-channel level. 100 % = unchanged, 0 % = mono." },
         { "monoBassOn", "Make everything below the Mono Below frequency mono (phase-coherent LR4 split)." },
         { "monoBassHz", "Below this frequency the signal is made mono." },
@@ -303,6 +319,7 @@ inline juce::String tooltipFor (const juce::String& id)
         if (id.endsWith ("Ratio")) return "Band ratio.";
         if (id.endsWith ("Gain")) return "Band output gain (also works as a broad tone control).";
     }
+    if (id.startsWith ("match") && id.length() <= 7) return "Learned Match EQ band gain (set by Learn; you can fine-tune it here or in your DAW).";
     if (id.startsWith ("dyn"))
     {
         if (id.endsWith ("Hz")) return "Dynamic band centre frequency.";

@@ -495,6 +495,7 @@ static void testToggleStress()
             p.eqOn = coin (rng); p.eqMode = mode (rng); p.highShelfDb = 4.0; p.lowCutOn = coin (rng);
             p.stereoOn = coin (rng); p.monoBassOn = coin (rng);
             p.mbOn = coin (rng); p.mbMode = mode (rng); p.bandThreshDb = { -30.0, -30.0, -30.0 }; p.bandRatio = { 3.0, 3.0, 3.0 };
+            p.matchOn = coin (rng); p.matchGainsDb = { 2.0, -1.0, 0.5, 0.0, 1.0, -2.0, 0.0, 1.5, -1.0, 2.0 };
             p.dynOn = coin (rng); p.compOn = coin (rng); p.compAutoMakeup = coin (rng); p.satOn = coin (rng); p.clipOn = coin (rng);
             c.setParams (p);
         }
@@ -508,6 +509,46 @@ static void testToggleStress()
     }
     check (finite, "random module toggling: output finite", 1);
     check (peak <= dbToGain (-1.0) + 1e-12, "random module toggling: sample peak <= ceiling (dBFS)", gainToDb (peak));
+}
+
+static void testMatchEq()
+{
+    const double fs = 48000.0;
+    std::vector<double> freqs;
+    for (double f = 20.0; f < 20000.0; f *= std::pow (2.0, 1.0 / 24.0)) freqs.push_back (f);
+
+    // 1) A curve made from known band gains is recovered.
+    const std::array<double, MatchEq::kBands> truth { 3.0, -2.0, 0.0, 1.5, -1.0, 0.0, 2.0, -3.0, 1.0, 0.0 };
+    std::vector<double> target;
+    for (double f : freqs) target.push_back (MatchEq::responseDb (truth, f, fs));
+    const auto g = MatchEq::fit (freqs, target, fs);
+    double worstGain = 0.0;
+    for (int i = 0; i < MatchEq::kBands; ++i) worstGain = std::max (worstGain, std::abs (g[(size_t) i] - truth[(size_t) i]));
+    check (worstGain < 0.5, "match EQ fit recovers known band gains (worst dB error)", worstGain);
+
+    // 2) A smooth tilt (-1.5 dB/octave around 1 kHz, the kind of gap a reference shows) is matched closely.
+    std::vector<double> tilt;
+    for (double f : freqs) tilt.push_back (std::clamp (-1.5 * std::log2 (f / 1000.0), -6.0, 6.0));
+    const auto gt = MatchEq::fit (freqs, tilt, fs);
+    double worst = 0.0;
+    for (size_t k = 0; k < freqs.size(); ++k)
+        if (freqs[k] > 40.0 && freqs[k] < 14000.0) worst = std::max (worst, std::abs (MatchEq::responseDb (gt, freqs[k], fs) - tilt[k]));
+    check (worst < 0.75, "match EQ follows a 1.5 dB/oct tilt, 40 Hz-14 kHz (worst dB)", worst);
+
+    // 3) Gains never exceed the gentle limit.
+    std::vector<double> extreme (freqs.size(), 20.0);
+    const auto ge = MatchEq::fit (freqs, extreme, fs);
+    double mx = 0; for (double v : ge) mx = std::max (mx, std::abs (v));
+    check (mx <= MatchEq::kMaxGainDb + 1e-9, "match EQ gains are limited to +/-6 dB", mx);
+
+    // 4) In the chain, Amount scales the curve: band 1 kHz at +4 dB, amount 50 % -> about +2 dB at 1 kHz.
+    MasterChain c; auto p = allOff();
+    p.matchOn = true; p.matchAmount = 0.5; p.matchGainsDb = {}; p.matchGainsDb[5] = 4.0;
+    c.setParams (p); c.prepare (fs);
+    std::vector<double> L, R;
+    runChain (c, [&] (int i, double& l, double& r) { l = r = 0.25 * std::sin (2 * kPi * 1000.0 / fs * i); }, (int) fs, L, R, (int) fs / 2);
+    const double d = rmsDb (L) - gainToDb (0.25 / std::sqrt (2.0));
+    check (std::abs (d - 2.0) < 0.1, "match EQ in chain: +4 dB band at 50 % amount gives +2 dB at 1 kHz", d);
 }
 
 int main()
@@ -525,6 +566,7 @@ int main()
     testLoudnessRange();
     testClipperAndMonitor();
     testToggleStress();
+    testMatchEq();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

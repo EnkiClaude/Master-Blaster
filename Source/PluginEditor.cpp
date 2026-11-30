@@ -241,7 +241,24 @@ Analyzer::Analyzer (MasterBlasterProcessor& p) : proc (p)
     loadButton.setTooltip ("Load a reference track (WAV/AIFF/FLAC/MP3...). Its average spectrum is overlaid, loudness-aligned, so you can compare tonal balance.");
     clearButton.setTooltip ("Remove the reference curve.");
     loadButton.onClick = [this] { loadReference(); };
-    clearButton.onClick = [this] { refCurve.clear(); refName.clear(); repaint(); };
+    clearButton.onClick = [this] { refCurve.clear(); refName.clear(); matchStatus.clear(); repaint(); };
+
+    addAndMakeVisible (matchToggle);
+    addAndMakeVisible (learnButton);
+    addAndMakeVisible (matchAmount);
+    matchToggle.setClickingTogglesState (true);
+    matchToggle.setTooltip (mbp::tooltipFor ("matchOn"));
+    matchToggleAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.state, "matchOn", matchToggle);
+    matchAmount.setSliderStyle (Slider::LinearHorizontal);
+    matchAmount.setColour (Slider::thumbColourId, colours::accent2);
+    matchAmount.setColour (Slider::trackColourId, colours::accent2.withAlpha (0.6f));
+    matchAmount.setColour (Slider::backgroundColourId, colours::panelEdge);
+    matchAmount.setTextBoxStyle (Slider::TextBoxRight, false, 46, 18);
+    matchAmount.setTooltip (mbp::tooltipFor ("matchAmount"));
+    matchAmountAtt = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.state, "matchAmount", matchAmount);
+    learnButton.setTooltip ("Learns a Match EQ from the difference between your output and the reference (both long-term averages). "
+                            "Play a representative part of your mix for at least 10 seconds first. Press again to refine.");
+    learnButton.onClick = [this] { learnMatch(); };
     startTimerHz (25);
 }
 
@@ -254,6 +271,12 @@ void Analyzer::resized()
     clearButton.setBounds (top.removeFromRight (60));
     top.removeFromRight (6);
     loadButton.setBounds (top.removeFromRight (140));
+    top.removeFromRight (16);
+    learnButton.setBounds (top.removeFromRight (100));
+    top.removeFromRight (6);
+    matchAmount.setBounds (top.removeFromRight (150));
+    top.removeFromRight (4);
+    matchToggle.setBounds (top.removeFromRight (84));
     r.removeFromTop (4);
     plot = r.toFloat().withTrimmedLeft (28.0f).withTrimmedBottom (14.0f);
 }
@@ -336,19 +359,6 @@ void Analyzer::paint (Graphics& g)
     g.setFont (FontOptions (13.0f, Font::bold));
     g.drawText ("ANALYZER", 10, 10, 120, 22, Justification::centredLeft);
     g.setFont (FontOptions (11.0f));
-    // Legend
-    {
-        int x = 110;
-        auto legend = [&] (Colour c, const String& t)
-        {
-            g.setColour (c); g.fillRect (x, 20, 14, 3); x += 18;
-            g.setColour (colours::dim); g.drawText (t, x, 10, 200, 22, Justification::centredLeft);
-            x += GlyphArrangement::getStringWidthInt (g.getCurrentFont(), t) + 16;
-        };
-        legend (colours::accent, "Output (avg, +3 dB/oct tilt)");
-        legend (colours::text.withAlpha (0.8f), "EQ curve");
-        if (refCurve.size() == (size_t) numPoints) legend (colours::ref, "Ref: " + refName);
-    }
 
     // Grid
     const float top = plot.getY(), bottom = plot.getBottom();
@@ -393,21 +403,52 @@ void Analyzer::paint (Graphics& g)
         g.strokePath (p, PathStrokeType (thick));
     };
 
-    // Align the reference to the output: the same average level from 100 Hz to 10 kHz.
-    if (refCurve.size() == (size_t) numPoints && outCurve.size() == (size_t) numPoints)
+    const auto aligned = alignedReference();
+    if (! aligned.empty()) drawCurve (aligned, colours::ref, 1.6f, false);
+    drawCurve (outCurve, colours::accent, 1.6f, true);
+
+    // Learned Match EQ curve (as applied: gains x amount), on the EQ scale
+    if (proc.state.getRawParameterValue ("matchOn")->load() > 0.5f)
     {
-        double so = 0, sr = 0; int n = 0;
+        std::array<double, mb::MatchEq::kBands> gains {};
+        const double amt = proc.state.getRawParameterValue ("matchAmount")->load() * 0.01;
+        for (int b = 0; b < mb::MatchEq::kBands; ++b) gains[(size_t) b] = proc.state.getRawParameterValue ("match" + String (b))->load() * amt;
+        const double fs = jmax (44100.0, proc.getCurrentSampleRate());
+        Path p;
         for (int i = 0; i < numPoints; ++i)
         {
             const double f = 20.0 * std::pow (1000.0, (double) i / (numPoints - 1));
-            if (f >= 100.0 && f <= 10000.0) { so += outCurve[(size_t) i]; sr += refCurve[(size_t) i]; ++n; }
+            const float x = plot.getX() + plot.getWidth() * (float) i / (numPoints - 1);
+            const float y = jlimit (top, bottom, jmap ((float) mb::MatchEq::responseDb (gains, f, fs), -eqRange, eqRange, bottom, top));
+            if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y);
         }
-        const float shift = n > 0 ? (float) ((so - sr) / n) : 0.0f;
-        std::vector<float> aligned (refCurve);
-        for (auto& v : aligned) v += (outCurve[0] > -140.0f ? shift : 0.0f);
-        drawCurve (aligned, colours::ref, 1.6f, false);
+        g.setColour (colours::accent2);
+        float dashes[] { 5.0f, 4.0f };
+        PathStrokeType (1.6f).createDashedStroke (p, p, dashes, 2);
+        g.fillPath (p);
     }
-    drawCurve (outCurve, colours::accent, 1.6f, true);
+    // Legend, inside the plot's top-left corner
+    {
+        int x = (int) plot.getX() + 8;
+        const int ly = (int) plot.getY() + 2;
+        g.setFont (FontOptions (11.0f));
+        auto legend = [&] (Colour c, const String& t)
+        {
+            g.setColour (c); g.fillRect (x, ly + 9, 14, 3); x += 18;
+            g.setColour (colours::dim); g.drawText (t, x, ly, 260, 20, Justification::centredLeft);
+            x += GlyphArrangement::getStringWidthInt (g.getCurrentFont(), t) + 16;
+        };
+        legend (colours::accent, "Output (avg, +3 dB/oct tilt)");
+        legend (colours::text.withAlpha (0.8f), "EQ curve");
+        if (refCurve.size() == (size_t) numPoints) legend (colours::ref, "Ref: " + refName);
+        if (proc.state.getRawParameterValue ("matchOn")->load() > 0.5f) legend (colours::accent2, "Match EQ");
+    }
+    if (matchStatus.isNotEmpty())
+    {
+        g.setColour (colours::accent2);
+        g.setFont (FontOptions (11.0f));
+        g.drawText (matchStatus, plot.toNearestInt().withTrimmedTop (22).removeFromTop (16).withTrimmedLeft (8), Justification::centredLeft);
+    }
 
     // EQ curve (its own +/-12 dB scale)
     {
@@ -422,6 +463,47 @@ void Analyzer::paint (Graphics& g)
         g.setColour (colours::text.withAlpha (0.8f));
         g.strokePath (p, PathStrokeType (1.5f));
     }
+}
+
+// The reference curve shifted to the output's level: same average from 100 Hz to 10 kHz.
+std::vector<float> Analyzer::alignedReference() const
+{
+    if (refCurve.size() != (size_t) numPoints || outCurve.size() != (size_t) numPoints || outCurve[0] < -140.0f) return {};
+    double so = 0, sr = 0; int n = 0;
+    for (int i = 0; i < numPoints; ++i)
+    {
+        const double f = 20.0 * std::pow (1000.0, (double) i / (numPoints - 1));
+        if (f >= 100.0 && f <= 10000.0) { so += outCurve[(size_t) i]; sr += refCurve[(size_t) i]; ++n; }
+    }
+    const float shift = n > 0 ? (float) ((so - sr) / n) : 0.0f;
+    std::vector<float> aligned (refCurve);
+    for (auto& v : aligned) v += shift;
+    return aligned;
+}
+
+void Analyzer::learnMatch()
+{
+    const auto aligned = alignedReference();
+    if (aligned.empty())
+    {
+        matchStatus = refCurve.empty() ? "Load a reference track first." : "Play your mix for a few seconds first.";
+        repaint();
+        return;
+    }
+    // Difference curve, smoothed to about 1/3 octave so single notes don't drive the fit.
+    std::vector<double> freqs, diff;
+    const int half = 4; // points either side (240 points over 10 octaves ~ 1/24 octave each)
+    for (int i = 0; i < numPoints; ++i)
+    {
+        double sum = 0; int cnt = 0;
+        for (int j = jmax (0, i - half); j <= jmin (numPoints - 1, i + half); ++j) { sum += aligned[(size_t) j] - outCurve[(size_t) j]; ++cnt; }
+        freqs.push_back (20.0 * std::pow (1000.0, (double) i / (numPoints - 1)));
+        diff.push_back (sum / cnt);
+    }
+    proc.undoManager.beginNewTransaction();
+    proc.applyMatchCurve (freqs, diff);
+    matchStatus = "Match learned. Adjust Amount to taste; press Learn again after a few seconds to refine.";
+    repaint();
 }
 
 void Analyzer::loadReference()
@@ -565,7 +647,34 @@ void MeterPanel::timerCallback()
     d.m = m.momentary.load(); d.s = m.shortTerm.load(); d.i = m.integrated.load();
     d.corr = m.correlation.load();
     if (matching) stepAutoMatch();
+    updateScope (256);
     repaint();
+}
+
+void MeterPanel::updateScope (int size)
+{
+    if (! scope.isValid() || scope.getWidth() != size)
+    {
+        scope = Image (Image::ARGB, size, size, true);
+        scopeL.assign (2048, 0.0f);
+        scopeR.assign (2048, 0.0f);
+    }
+    // Fade what is there, then draw the latest ~2048 frames as faint dots.
+    scope.multiplyAllAlphas (0.72f);
+    proc.readScope (scopeL.data(), scopeR.data(), (int) scopeL.size());
+    const float ceiling = Decibels::decibelsToGain (proc.state.getRawParameterValue ("limCeiling")->load());
+    const float scale = (float) size * 0.5f / jmax (0.05f, ceiling);
+    const float cx = (float) size * 0.5f, cy = (float) size * 0.5f;
+    Image::BitmapData px (scope, Image::BitmapData::readWrite);
+    const auto col = colours::accent;
+    for (size_t i = 0; i < scopeL.size(); ++i)
+    {
+        const float m = (scopeL[i] + scopeR[i]) * 0.70710678f, sd = (scopeR[i] - scopeL[i]) * 0.70710678f;
+        const int x = (int) (cx + sd * scale), y = (int) (cy - m * scale);
+        if (x < 0 || y < 0 || x >= size || y >= size) continue;
+        auto p = px.getPixelColour (x, y);
+        px.setPixelColour (x, y, col.withAlpha (jmin (1.0f, p.getFloatAlpha() + 0.25f)));
+    }
 }
 
 static String fmtLufs (float v) { return v < -69.0f ? String ("--") : String (v, 1); }
@@ -671,7 +780,7 @@ void MeterPanel::paint (Graphics& g)
     // Loudness history: last 60 s of short-term (line) and momentary (faint) loudness, with the target.
     {
         area.removeFromTop (10);
-        auto gArea = area.withTrimmedBottom (24);
+        auto gArea = area.removeFromTop (150);
         g.setColour (colours::text);
         g.setFont (FontOptions (13.0f, Font::bold));
         g.drawText ("HISTORY (60 s)", gArea.removeFromTop (20), Justification::centredLeft);
@@ -706,6 +815,32 @@ void MeterPanel::paint (Graphics& g)
         drawHist (histM, colours::dim.withAlpha (0.5f), 1.0f);
         drawHist (histS, colours::accent, 1.6f);
         historyArea = gArea;
+    }
+
+    // Vectorscope: mid (L+R) points up, side (L-R) left/right. A mono signal is a
+    // vertical line, a wide mix a fuzzy ball, and an out-of-phase signal spreads sideways.
+    {
+        area.removeFromTop (10);
+        g.setColour (colours::text);
+        g.setFont (FontOptions (13.0f, Font::bold));
+        g.drawText ("VECTORSCOPE", area.removeFromTop (20), Justification::centredLeft);
+        auto sq = area.withTrimmedBottom (24);
+        const int size = jmin (sq.getWidth(), sq.getHeight());
+        auto box = sq.withSizeKeepingCentre (size, size);
+        g.setColour (colours::bg);
+        g.fillRoundedRectangle (box.toFloat(), 3.0f);
+        g.setColour (colours::panelEdge);
+        const auto c = box.getCentre().toFloat();
+        const float rad = (float) size * 0.5f;
+        g.drawLine (c.x - rad, c.y - rad, c.x + rad, c.y + rad, 1.0f);      // pure left / pure right diagonals
+        g.drawLine (c.x - rad, c.y + rad, c.x + rad, c.y - rad, 1.0f);
+        g.drawVerticalLine ((int) c.x, c.y - rad, c.y + rad);
+        g.setFont (FontOptions (10.0f));
+        g.setColour (colours::dim);
+        g.drawText ("M", (int) c.x + 3, box.getY() + 2, 12, 12, Justification::centredLeft);
+        g.drawText ("L", box.getX() + 4, box.getY() + 2, 12, 12, Justification::centredLeft);
+        g.drawText ("R", box.getRight() - 14, box.getY() + 2, 12, 12, Justification::centredLeft);
+        if (scope.isValid()) g.drawImage (scope, box.toFloat());
     }
 
     g.setColour (colours::dim);

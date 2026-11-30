@@ -111,6 +111,18 @@ int main (int argc, char** argv)
             for (int i = 0; i < 100 && ! mbEd->getAnalyzer().hasReference(); ++i)
                 juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
             check (mbEd->getAnalyzer().hasReference(), "reference track analysed");
+
+            // Learn a Match EQ from the (noise-like) output vs. the reference, then make sure
+            // a factory preset keeps it.
+            for (int i = 0; i < 80; ++i) { feed (8); juce::MessageManager::getInstance()->runDispatchLoopUntil (40); }
+            mbEd->getAnalyzer().learnMatch();
+            float maxGain = 0.0f;
+            for (int b = 0; b < 10; ++b) maxGain = std::max (maxGain, std::abs (value (("match" + juce::String (b)).toRawUTF8())));
+            check (value ("matchOn") > 0.5f && maxGain > 0.1f && maxGain <= 6.0f, "Match EQ learned from the reference");
+            const float before = value ("match3");
+            proc.setCurrentProgram (1);
+            check (value ("matchOn") > 0.5f && std::abs (value ("match3") - before) < 1e-4f, "factory preset keeps the learned Match EQ");
+            proc.setCurrentProgram (0);
         }
         wav.deleteFile();
     }

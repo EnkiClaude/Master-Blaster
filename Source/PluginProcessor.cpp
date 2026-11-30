@@ -87,6 +87,13 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
             ++w;
         }
         analyzerWrite.store (w, std::memory_order_release);
+        uint32_t sw = scopeWrite.load (std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i, ++sw)
+        {
+            scopeL[(size_t) (sw & (scopeSize - 1))] = (float) oL[i];
+            scopeR[(size_t) (sw & (scopeSize - 1))] = (float) oR[i];
+        }
+        scopeWrite.store (sw, std::memory_order_release);
     }
 
     const auto& m = chain.getMeters();
@@ -171,7 +178,7 @@ std::map<juce::String, float> MasterBlasterProcessor::currentValues() const
     return values;
 }
 
-void MasterBlasterProcessor::applyValues (const std::map<juce::String, float>& values, bool resetOthers)
+void MasterBlasterProcessor::applyValues (const std::map<juce::String, float>& values, bool resetOthers, bool keepMatch)
 {
     undoManager.beginNewTransaction();
     for (auto* p : getParameters())
@@ -179,6 +186,7 @@ void MasterBlasterProcessor::applyValues (const std::map<juce::String, float>& v
         {
             float norm;
             if (auto it = values.find (rp->getParameterID()); it != values.end()) norm = rp->convertTo0to1 (it->second);
+            else if (keepMatch && rp->getParameterID().startsWith ("match")) continue;
             else if (resetOthers) norm = rp->getDefaultValue();
             else continue;
             if (std::abs (norm - rp->getValue()) > 1.0e-7f)
@@ -196,7 +204,7 @@ void MasterBlasterProcessor::loadFactoryPreset (int index)
     if (! juce::isPositiveAndBelow (index, (int) list.size())) return;
     std::map<juce::String, float> values;
     for (const auto& [id, v] : list[(size_t) index].values) values[id] = v;
-    applyValues (values, true);
+    applyValues (values, true, true);
     currentProgram = index;
     currentPresetName = list[(size_t) index].name;
 }
@@ -315,6 +323,41 @@ void MasterBlasterProcessor::readHistory (float* shortTerm, float* momentary, in
         shortTerm[i] = valid ? histShort[(size_t) (idx % historySize)] : -150.0f;
         momentary[i] = valid ? histMomentary[(size_t) (idx % historySize)] : -150.0f;
     }
+}
+
+void MasterBlasterProcessor::readScope (float* left, float* right, int num) const
+{
+    num = juce::jmin (num, scopeSize);
+    const uint32_t w = scopeWrite.load (std::memory_order_acquire);
+    for (int i = 0; i < num; ++i)
+    {
+        const auto idx = (size_t) ((w - (uint32_t) num + (uint32_t) i) & (scopeSize - 1));
+        left[i] = scopeL[idx];
+        right[i] = scopeR[idx];
+    }
+}
+
+void MasterBlasterProcessor::applyMatchCurve (const std::vector<double>& freqs, const std::vector<double>& diffDb)
+{
+    const double fs = currentSampleRate > 0.0 ? currentSampleRate : 48000.0;
+    // The output spectrum already includes any Match EQ that is applied, so add the
+    // applied curve back: the fit then targets the whole correction, not just the rest.
+    std::array<double, mb::MatchEq::kBands> applied {};
+    const bool on = state.getRawParameterValue ("matchOn")->load() > 0.5f;
+    const double amount = state.getRawParameterValue ("matchAmount")->load() * 0.01;
+    for (int b = 0; b < mb::MatchEq::kBands; ++b)
+        applied[(size_t) b] = on ? state.getRawParameterValue ("match" + juce::String (b))->load() * amount : 0.0;
+    std::vector<double> target (diffDb.size());
+    for (size_t k = 0; k < freqs.size(); ++k) target[k] = diffDb[k] + mb::MatchEq::responseDb (applied, freqs[k], fs);
+
+    // Fit the full correction, then store it so that gain x amount reproduces it.
+    // At low amounts that would need gains above the limit, so store the full
+    // correction and let Amount scale it.
+    const auto gains = mb::MatchEq::fit (freqs, target, fs);
+    std::map<juce::String, float> values;
+    for (int b = 0; b < mb::MatchEq::kBands; ++b) values["match" + juce::String (b)] = (float) gains[(size_t) b];
+    values["matchOn"] = 1.0f;
+    applyValues (values, false);
 }
 
 void MasterBlasterProcessor::readAnalyzer (float* dest, int num) const
