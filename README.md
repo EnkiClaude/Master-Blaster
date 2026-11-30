@@ -4,15 +4,18 @@ A one-stop **mastering chain** for your master bus: VST3 and AU (plus a standalo
 
 ![UI](docs/ui.png)
 
+**New here? Start with the [User Guide](docs/USER_GUIDE.md)**: plain-English explanations of every control, a quick start, and recipes. **Download:** the [Releases page](https://github.com/EnkiClaude/Master-Blaster/releases) has a Mac installer (.pkg) and a Windows installer (.exe).
+
 ## Signal chain
 
 ```
-Input → EQ → Stereo → Multiband → Dynamic EQ → Glue comp → Saturate (4x OS) → Drive → Clipper (4x OS) → True-peak limiter → Compare/Monitor → Dither
+Input → EQ → Match EQ → Stereo → Multiband → Dynamic EQ → Glue comp → Saturate (4x OS) → Drive → Clipper (4x OS) → True-peak limiter → Compare/Monitor → Dither
 ```
 
 | Stage | What it does | Technique |
 |---|---|---|
 | **Input / EQ** | input trim, 24 dB/oct low cut, low shelf, two bells, "Air" shelf; **Stereo / Mid / Side** mode | Vicanek matched-response biquads: the analog curve holds right up to 20 kHz (no bilinear cramping) |
+| **Match EQ** | learns a gentle 10-band correction from a reference track; Amount control | octave-spaced matched bells (±6 dB), regularised least-squares fit to the smoothed spectrum difference |
 | **Stereo** | width (M/S), mono bass below a chosen frequency | LR4 high-pass on the side channel, matching allpass on mid (phase-coherent) |
 | **Multiband** | 3-band compressor with per-band gain and GR meters; **Stereo / Mid / Side** mode | LR4 crossovers that sum flat (zero latency); in M or S mode the untouched channel gets the matching allpass |
 | **Dynamic EQ** | two bells that cut only while their band is loud (de-harsh, de-ess, tame boom) | constant-Q SVF band-pass, x + (g − 1)·BP(x): per-sample gain with no coefficient recalculation |
@@ -23,7 +26,7 @@ Input → EQ → Stereo → Multiband → Dynamic EQ → Glue comp → Saturate 
 | **Compare** | **Bypass**: the dry input at the processed loudness. **Delta**: only what the processing changes | latency-aligned dry path, K-weighted 3 s loudness match |
 | **Monitor** | **Mono** (L+R)/2 for mono-compatibility checks, **Side** (L−R)/2 to hear the stereo-only content | monitoring only; the meters keep reading the stereo output |
 | **Dither** | 24-bit or 16-bit TPDF, optional noise shaping | the last stage in the chain |
-| **Meters** | momentary, short-term and integrated LUFS, true-peak max, **loudness range (LRA)**, **peak-to-loudness ratio (PLR)**, **60 s loudness history**, GR per stage, correlation | ITU-R BS.1770-4 / EBU R128 / EBU Tech 3342 |
+| **Meters** | momentary, short-term and integrated LUFS, true-peak max, **loudness range (LRA)**, **peak-to-loudness ratio (PLR)**, **60 s loudness history**, **vectorscope**, GR per stage, correlation | ITU-R BS.1770-4 / EBU R128 / EBU Tech 3342 |
 | **Analyzer** | long-term output spectrum (+3 dB/oct tilt), EQ curve, **reference-track overlay** (loudness-aligned) | 8192-point FFT, 1/6-octave smoothing |
 
 Workflow tools:
@@ -63,7 +66,9 @@ ctest --test-dir build -C Release      # DSP test suite
 * **Linux:** copy the `.vst3` to `~/.vst3`.
 * If you have a local JUCE checkout, pass `-DJUCE_DIR=/path/to/JUCE`.
 
-**Releases:** pushing a version tag (for example `git tag v1.2.0 && git push origin v1.2.0`) builds all three platforms, runs every check, and publishes a GitHub Release with a zip per platform.
+**Installers:** CI builds a macOS `.pkg` (AU + VST3 into `/Library/Audio/Plug-Ins`) and a Windows Inno Setup `.exe` (VST3 into `Common Files\VST3`, with an uninstaller). It installs both on the CI machines and validates the installed plugins. Sources are in `installer/`.
+
+**Releases:** in the Actions tab choose *Build → Run workflow* and enter a tag such as `v1.3.0`, or push a version tag (for example `git tag v1.2.0 && git push origin v1.2.0`) builds all three platforms, runs every check, and publishes a GitHub Release with a zip per platform.
 
 **Prebuilt binaries:** the GitHub Actions workflow builds macOS (VST3 + AU, universal), Windows and Linux. It runs the tests, pluginval and `auval`, and uploads the bundles as workflow artifacts. The builds are unsigned. On macOS, after copying the plugins, run:
 
@@ -100,5 +105,6 @@ Source/dsp/        framework-free DSP (Filters, Oversampling, Dynamics, Loudness
 Source/            JUCE processor, parameters, editor
 tests/             DSP test suite
 tools/host_check/  VST3 host check and UI snapshot tools
-docs/              research notes and screenshot
+docs/              user guide, research notes and screenshot
+installer/         macOS .pkg and Windows Inno Setup installer sources
 ```

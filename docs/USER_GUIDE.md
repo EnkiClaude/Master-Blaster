@@ -1,0 +1,163 @@
+# Master Blaster: User Guide
+
+Master Blaster is a complete mastering chain in one plugin. You put it on your **master bus** (the final output of your song), and it handles the jobs a mastering engineer does: tone shaping, controlling dynamics, adding loudness safely, and checking everything with accurate meters.
+
+This guide is written for musicians, not engineers. You don't need to understand the maths. Each section explains what a control does, when to use it, and good starting values.
+
+![Master Blaster](ui.png)
+
+---
+
+## 1. Installing
+
+1. Go to the [Releases page](https://github.com/EnkiClaude/Master-Blaster/releases) and open the newest version.
+2. Download the installer for your computer:
+   * **Mac:** `Master Blaster <version>.pkg`
+   * **Windows:** `Master Blaster <version> Setup.exe`
+3. Open it and click through.
+   * **Mac, first time only:** if macOS says it "can't verify the developer", open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**. (The plugin isn't signed with a paid Apple developer certificate. Nothing is wrong with the file.)
+   * **Windows:** if a blue "Windows protected your PC" box appears, click **More info → Run anyway**.
+4. Restart your music app. Master Blaster appears under the maker **"Master Blaster"**:
+   * **Logic / GarageBand:** Audio Units → Master Blaster
+   * **Ableton, FL Studio, Cubase, Reaper, Studio One:** VST3 plugins. If it's missing, run your app's "rescan plugins" option.
+
+---
+
+## 2. The 60-second quick start
+
+1. Put Master Blaster as the **last plugin on your master bus**.
+2. Pick a **preset** close to your style (top-left menu), for example *Streaming -14*, *Loud EDM / Club* or *Gentle Acoustic*.
+3. Play the **loudest part** of your song.
+4. Check the **Target** knob on the right (−14 LUFS is right for Spotify, YouTube and Apple Music) and press **Auto Match**. It listens, turns the limiter's Drive up or down, and repeats until your song hits the target.
+5. Press **Bypass** to compare with the original at the *same loudness*. If the processed version sounds better, you're done. If not, read on.
+
+---
+
+## 3. What each section does
+
+Every section has an **ON** button in its top-right corner. Turning a section off fades it out smoothly (no clicks) and dims its controls. Hover over any control for a short explanation. **Double-click** a knob to reset it, or **click its number** to type a value (for example `3.5k`).
+
+### Input / EQ: the tone of the whole song
+* **Input:** level going in. Leave at 0 unless your mix is very quiet or very loud.
+* **Low Cut:** removes deep rumble you can't hear but that wastes loudness. 20–30 Hz is safe for music.
+* **Low / Low Mid / High Mid / Air:** broad tone controls. Small moves (±1–2 dB) are usually all a master needs.
+  * Muddy? Try **Low Mid −1 dB around 250–400 Hz**.
+  * Dull? Try **Air +1 dB**.
+* **Mode:** *Stereo* changes everything. *Mid* changes only the centre (vocals, kick, bass). *Side* changes only the edges (wide synths, reverb, room). Example: *Side* + a little *Air* makes a mix feel wider and more open without making the vocal harsh.
+
+### Match EQ: sound more like a song you love
+1. In the **Analyzer** at the bottom, click **Load reference…** and choose a finished song you'd like yours to resemble tonally.
+2. Play your song for at least 10 seconds, ideally a full-energy section.
+3. Click **Learn match**. Master Blaster compares the two and creates a gentle 10-band correction (the dashed orange curve).
+4. Use the **Amount** slider to taste. **30–60%** usually sounds most natural; 100% copies the reference's tone as closely as the gentle limits allow.
+
+It only changes *tone*, not loudness. Press **Learn match** again later to refine it. Loading a factory preset keeps your learned match.
+
+### Stereo: width and a solid low end
+* **Width:** 100% = unchanged. Above 100% widens, below narrows. Go easy: past about 120% can sound phasey on phones.
+* **Mono Bass:** makes everything below *Mono Below* (around 120 Hz) mono. This tightens the low end and is safer for clubs and vinyl. Keep it on.
+
+### Multiband: control the lows, mids and highs separately
+For example, stop the bass from jumping out, or tame harsh highs only when they get loud.
+* **X-Low / X-High:** where the bands split (default 150 Hz and 3.5 kHz).
+* **Thr (threshold):** how loud a band must get before it's turned down. **Ratio:** how strongly.
+* **Gain:** turn a whole band up or down.
+* **Mode:** *Mid* or *Side* lets you, for example, control only the centre bass.
+* The small meters in the panel's title bar show how much each band is being turned down.
+
+### Dynamic EQ: fix a problem only when it happens
+Two bands that cut a frequency only while it's too loud. Good for harsh cymbals (around 3–7 kHz), sharp "S" sounds (6–8 kHz) or boomy notes (100–250 Hz).
+* **Freq / Q:** where, and how wide.
+* **Thr:** when it starts working.
+* **Range:** the most it can cut.
+
+### Glue Comp: make the mix feel like one piece
+A gentle compressor for the whole mix.
+* Aim for **1–3 dB** on its gain-reduction meter during loud parts. Lower the **Threshold** for more.
+* **Ratio 1.5–2:1**, **Attack 30 ms** (lets drums punch through) and **Release ~250 ms** are good starting points.
+* **Auto Rel:** adapts the release to the music. Recommended.
+* **Auto Gain:** keeps the volume the same as you add compression, so you judge the sound, not the level.
+* **SC HPF:** stops the kick and bass from making the whole mix pump. Leave around 90 Hz.
+
+### Saturate: warmth and density
+Gentle analogue-style saturation.
+* **Drive:** amount.
+* **Warmth:** adds richer, "tape-like" harmonics.
+* **Mix:** blends with the clean sound.
+
+Start subtle (Drive 2–4 dB, Mix 30–60%).
+
+### Clipper: extra loudness, cleanly
+Shaves off the very tips of peaks before the limiter, so the limiter has less work to do. The result is usually louder and punchier than using the limiter alone.
+* **Level:** where clipping starts, relative to the Ceiling. 0 dB is a good default.
+* **Softness:** higher is smoother; lower is edgier.
+
+### Limiter: final loudness and safety
+* **Drive:** **this is your loudness knob.** More drive is louder, but too much squashes the life out of the song. Auto Match sets it for you.
+* **Ceiling:** the absolute maximum output level. **−1.0 dBTP** is the safe value for streaming; don't go above −0.3.
+* **Release / Auto Rel:** leave Auto Rel on.
+* **Lookahead:** 2 ms is a good default. Longer is smoother on drums but adds a little delay.
+* **True Peak:** keep on. It catches peaks that occur *between* samples, which would otherwise distort after MP3/AAC conversion.
+* **Dither:** only turn on when exporting a **16-bit** file (for example a CD master), and only if your DAW isn't already adding dither.
+
+---
+
+## 4. Checking your master
+
+### The buttons above the meters
+* **Bypass:** hear the original at the *same loudness* as the processed version. This is the honest comparison, because louder always *sounds* better.
+* **Delta:** hear only what Master Blaster is changing. If you hear lots of distortion or pumping here, back off the Drive, Clipper or compression.
+* **Mono:** check that the song still works on a single speaker (phone, club, Bluetooth). If the vocal or bass suddenly gets quieter, reduce Width or Side boosts.
+* **Side:** hear only the stereo edges. Useful for spotting harsh or phasey wide sounds.
+
+These buttons only change what *you* hear; the meters keep measuring the real output.
+
+### The meters (right column)
+| Meter | What it tells you | Good values |
+|---|---|---|
+| **Integrated** | average loudness of the whole song | Spotify / YouTube: **−14**, Apple Music: **−16**, club: −8 to −6 |
+| **Momentary / Short** | loudness right now / over the last 3 s | for watching sections |
+| **True Peak** | highest peak | at or below your Ceiling (it turns red if not) |
+| **LRA** | how much the loudness varies through the song | pop/EDM 3–8 LU; acoustic and classical more |
+| **PLR** | how much punch is left (peak minus loudness) | below about 8 dB is very squashed |
+| **Gain reduction** | how hard Glue, Clipper and Limiter are working | limiter mostly under 3–4 dB |
+| **Correlation** | stereo safety | positive is good; below 0 means mono problems |
+| **History** | the last 60 s of loudness against your target | the line should hover near the target |
+| **Vectorscope** | the shape of your stereo image | a tall, slightly fuzzy shape is healthy; a wide flat smear means phase problems |
+
+### The Analyzer (bottom)
+* **Green:** your song's average tonal balance, tilted so that a well-balanced mix looks roughly flat.
+* **White line:** your EQ settings.
+* **Purple:** the reference track you loaded, level-matched to yours.
+* **Dashed orange:** your learned Match EQ.
+
+---
+
+## 5. Handy extras
+* **A / B / C / D:** four snapshots of all settings. Click a letter to store the current settings there and switch. Great for comparing two ideas.
+* **Undo / Redo:** for every change, including presets and Auto Match.
+* **Save:** stores your own presets; they appear under *User* in the preset menu.
+* **Resizing:** drag the bottom-right corner to make the window bigger or smaller.
+
+---
+
+## 6. Common recipes
+
+| Goal | Try |
+|---|---|
+| Streaming release | Preset *Streaming −14* → Auto Match → check Bypass |
+| Louder club master | Preset *Loud EDM / Club* → Clipper ON → Target −8 → Auto Match |
+| Mix sounds dull next to a reference | Load reference → Learn match → Amount 40% |
+| Harsh cymbals | Dynamic EQ ON, band 1 at 5 kHz, Q 2, Range −4 dB |
+| Boomy bass notes | Multiband ON, lower Low Thr until the Lo meter shows 2–3 dB |
+| Wider but still mono-safe | EQ Mode *Side*, Air +1.5 dB, Width 110%, Mono Bass ON, check Mono |
+| Podcast or voice | Preset *Podcast / Voice −16* |
+
+---
+
+## 7. Troubleshooting
+* **I don't see the plugin:** restart your music app and run its plugin rescan. On a Mac, make sure the installer finished (see the first-time note in section 1).
+* **It sounds distorted:** lower **Drive**, or turn the **Clipper** Level up (towards +3 dB), and check **Delta**.
+* **It pumps or breathes:** lower the Glue Comp's ratio or raise its threshold, turn on **Auto Rel**, and raise **SC HPF**.
+* **True Peak turns red:** make sure **True Peak** is on and the Ceiling is at −1 dBTP.
+* **Latency:** Master Blaster delays audio by about 3 ms and tells your DAW, which compensates automatically.

@@ -62,16 +62,45 @@ jobs:
           unzip -q pluginval.zip
           xvfb-run -a ./pluginval --strictness-level 8 --validate "build/MasterBlaster_artefacts/Release/VST3/Master Blaster.vst3"
 
-      - name: pluginval (macOS, VST3 + AU)
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "version=$(sed -n 's/^project(MasterBlaster VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: macOS installer (build, install, validate the installed plugins)
         if: runner.os == 'macOS'
         run: |
+          installer/macos/build_pkg.sh "${{ steps.ver.outputs.version }}" build/MasterBlaster_artefacts/Release installers
+          sudo installer -pkg "installers/Master Blaster ${{ steps.ver.outputs.version }}.pkg" -target /
+          test -f "/Library/Audio/Plug-Ins/Components/Master Blaster.component/Contents/MacOS/Master Blaster"
+          test -f "/Library/Audio/Plug-Ins/VST3/Master Blaster.vst3/Contents/MacOS/Master Blaster"
           curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
           unzip -q pluginval.zip
-          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 8 --validate "build/MasterBlaster_artefacts/Release/VST3/Master Blaster.vst3"
-          mkdir -p ~/Library/Audio/Plug-Ins/Components
-          cp -R "build/MasterBlaster_artefacts/Release/AU/Master Blaster.component" ~/Library/Audio/Plug-Ins/Components/
+          ./pluginval.app/Contents/MacOS/pluginval --strictness-level 8 --validate "/Library/Audio/Plug-Ins/VST3/Master Blaster.vst3"
           killall -9 AudioComponentRegistrar || true
           auval -v aufx Mbm1 Mbls
+
+      - name: Windows installer (build, install silently, check, uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" }
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" }
+          $v = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force installers | Out-Null
+          & $iscc "/DAppVersion=$v" "/DSourceVst3=$PWD\build\MasterBlaster_artefacts\Release\VST3\Master Blaster.vst3" "/DOutputDir=$PWD\installers" installer\windows\MasterBlaster.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $setup = "installers\Master Blaster $v Setup.exe"
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          $dll = "$env:CommonProgramFiles\VST3\Master Blaster.vst3\Contents\x86_64-win\Master Blaster.vst3"
+          if (-not (Test-Path $dll)) { Write-Error "VST3 not installed at $dll"; exit 1 }
+          Write-Host "Installed OK: $dll"
+          $unins = Get-ChildItem "$env:ProgramFiles\Master Blaster\unins*.exe" | Select-Object -First 1
+          Start-Process -FilePath $unins.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path "$env:CommonProgramFiles\VST3\Master Blaster.vst3") { Write-Error "Uninstall left files behind"; exit 1 }
+          Write-Host "Uninstalled OK"
 
       - name: Package
         shell: bash
@@ -96,6 +125,8 @@ jobs:
           else
             (cd dist && zip -qr "../release/$name" .)
           fi
+          if [ -d installers ]; then cp installers/*.pkg installers/*.exe release/ 2>/dev/null || true; fi
+          ls -l release
 
       - uses: actions/upload-artifact@v4
         with:
@@ -132,13 +163,13 @@ jobs:
         run: |
           ls -l release
           case "$TAG" in v[0-9]*) ;; *) echo "Release tag must look like v1.2.0, got '$TAG'"; exit 1 ;; esac
-          notes="Unsigned builds. macOS: copy the .component to ~/Library/Audio/Plug-Ins/Components and the .vst3 to ~/Library/Audio/Plug-Ins/VST3, then run: xattr -dr com.apple.quarantine on both. Windows: copy the .vst3 to C:\\Program Files\\Common Files\\VST3. Linux: copy the .vst3 to ~/.vst3."
+          notes="**Easiest install:** Mac: download the .pkg and open it (first time: if macOS says it can't check the developer, open System Settings > Privacy & Security, scroll down and click Open Anyway). Windows: download the Setup .exe and run it (if SmartScreen appears, click More info > Run anyway). Then restart your music app. The zips contain the same plugins for manual installation. New to Master Blaster? Read the user guide: https://github.com/${GITHUB_REPOSITORY}/blob/main/docs/USER_GUIDE.md"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # Release already exists (e.g. created on the website): just attach or refresh the zips.
-            gh release upload "$TAG" release/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             # Creates the tag at the commit that was just built and tested.
-            gh release create "$TAG" release/*.zip \
+            gh release create "$TAG" release/* \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "Master Blaster $TAG" \

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Master Blaster @VERSION@</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+    <domains enable_localSystem="true"/>
+    <choices-outline>
+        <line choice="default"/>
+    </choices-outline>
+    <choice id="default" title="Master Blaster">
+        <pkg-ref id="com.masterblaster.masterblaster.plugins"/>
+    </choice>
+    <pkg-ref id="com.masterblaster.masterblaster.plugins" version="@VERSION@" onConclusion="none">plugins.pkg</pkg-ref>
+</installer-gui-script>

@@ -128,7 +128,16 @@ private:
     std::vector<float> fftData, avgPower;
     std::vector<float> outCurve, refCurve;
     juce::String refName;
-    juce::TextButton loadButton { "Load reference..." }, clearButton { "Clear" };
+    juce::TextButton loadButton { "Load reference..." }, clearButton { "Clear" }, learnButton { "Learn match" };
+    juce::ToggleButton matchToggle { "Match EQ" };
+    juce::Slider matchAmount;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchToggleAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> matchAmountAtt;
+    juce::String matchStatus;
+    std::vector<float> alignedReference() const;
+public:
+    void learnMatch(); // also used by the snapshot tool's checks
+private:
     std::unique_ptr<juce::FileChooser> chooser;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
     juce::Rectangle<float> plot;
@@ -152,6 +161,10 @@ private:
     struct Disp { float in = -150, out = -150, tp = -150, comp = 0, lim = 0, clip = 0, makeup = 0, match = 0, m = -150, s = -150, i = -150, lra = 0, corr = 1; } d;
     std::array<float, MasterBlasterProcessor::historySize> histS {}, histM {};
     juce::Rectangle<int> historyArea;
+    // Vectorscope: an image with persistence; new dots are drawn over a slowly fading copy.
+    juce::Image scope;
+    std::vector<float> scopeL, scopeR;
+    void updateScope (int size);
     juce::String status;
 
     // Auto Match: measure, adjust the limiter drive, repeat until on target.

@@ -33,6 +33,18 @@ The EQ and multiband can work on L/R, on Mid only, or on Side only. In Mid or Si
 
 Each band computes y = x + (g − 1)·BP(x), where BP is a unity-peak, constant-Q state-variable band-pass. The detector uses the same band-pass output, so the band reacts only to what it treats. The gain g can change every sample with no coefficient recalculation, so there is no zipper noise and no latency.
 
+### Match EQ
+
+The analyzer keeps long-term average spectra of the output and of a reference track, both in 1/6-octave bands, with the reference level-aligned over 100 Hz–10 kHz. Learn match then:
+
+1. takes the difference between the two and smooths it to about 1/3 octave,
+2. adds back any Match EQ already applied, so a second press refines the result instead of stacking on top,
+3. fits ten octave-spaced matched bells (Q 1.0, gains limited to ±6 dB) with a ridge-regularised least-squares solve.
+
+The bells overlap, so simply setting each one to the difference at its own centre frequency would overshoot. Points outside 25 Hz–18 kHz are ignored.
+
+In the tests the fit recovers known band gains to within 0.25 dB and follows a 1.5 dB/octave tilt to within about 0.5 dB. **Amount** scales the whole curve, because a partial match (30–60 %) usually sounds most natural.
+
 ## 3. Crossovers — Linkwitz-Riley 4th order
 
 * LR4 low and high outputs add up to an allpass: flat magnitude, phase-coherent, **zero latency**. A linear-phase FIR crossover would add 20–80 ms of latency and pre-ringing, so this is the better choice for a low-latency master bus.

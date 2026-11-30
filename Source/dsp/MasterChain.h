@@ -2,7 +2,8 @@
 // The complete Master Blaster signal chain, independent of any plugin framework
 // so the test suite can run it directly.
 //
-//  in gain -> EQ (low cut + 4 matched bands; stereo / mid / side) -> stereo (width, mono bass)
+//  in gain -> EQ (low cut + 4 matched bands; stereo / mid / side) -> match EQ (10 bands)
+//  -> stereo (width, mono bass)
 //  -> 3-band compressor (stereo / mid / side) -> 2-band dynamic EQ -> glue compressor
 //  -> saturator (4x oversampled) -> drive -> soft clipper (4x oversampled) -> true-peak limiter
 //  -> compare (level-matched bypass / delta) -> monitor (mono / side) -> dither
@@ -14,6 +15,7 @@
 #include "Oversampling.h"
 #include "Dynamics.h"
 #include "Loudness.h"
+#include "MatchEq.h"
 #include <array>
 
 namespace mb
@@ -29,6 +31,10 @@ struct ChainParams
     double highMidHz = 3000.0, highMidDb = 0.0, highMidQ = 0.7;
     double highShelfHz = 12000.0, highShelfDb = 0.0;
     int eqMode = 0;           // 0 stereo, 1 mid only, 2 side only
+
+    bool matchOn = false;
+    double matchAmount = 0.5;                   // 0..1 of the fitted correction
+    std::array<double, MatchEq::kBands> matchGainsDb {};
 
     bool stereoOn = true;
     double width = 1.0;       // 0 = mono, 1 = unchanged, 2 = double side
@@ -115,6 +121,7 @@ public:
     {
         for (auto& ch : lowCut) for (auto& f : ch) f.reset();
         for (auto& ch : eq) for (auto& f : ch) f.reset();
+        for (auto& ch : matchEq) for (auto& f : ch) f.reset();
         for (auto& ch : xo) for (auto& f : ch) f.reset();
         for (auto& a : xoAp) a.reset();
         for (auto& ch : msAp) for (auto& a : ch) a.reset();
@@ -210,7 +217,8 @@ private:
         kWidth, kMonoHz, kXlo, kXhi, kBg0, kBg1, kBg2, kMakeup, kCompMix, kSatDrive, kSatWarm, kSatMix,
         kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kWetClip,
         kWetEq, kWetLowCut, kWetStereo, kWetMono, kWetMb, kWetDyn, kWetComp, kWetSat, kWetAutoMakeup,
-        kEqSt, kEqMid, kEqSide, kMbSt, kMbMid, kMbSide, kCmpOff, kCmpByp, kCmpDelta, kMonSt, kMonMono, kMonSide, kNumSmooth
+        kEqSt, kEqMid, kEqSide, kMbSt, kMbMid, kMbSide, kCmpOff, kCmpByp, kCmpDelta, kMonSt, kMonMono, kMonSide,
+        kWetMatch, kMatch0, kNumSmooth = kMatch0 + MatchEq::kBands
     };
 
     inline double v (int i) const noexcept { return smooth[(size_t) i].value(); }
@@ -234,8 +242,14 @@ private:
             oneHot (p.eqMode, 0), oneHot (p.eqMode, 1), oneHot (p.eqMode, 2),
             oneHot (p.mbMode, 0), oneHot (p.mbMode, 1), oneHot (p.mbMode, 2),
             oneHot (p.compare, 0), oneHot (p.compare, 1), oneHot (p.compare, 2),
-            oneHot (p.monitor, 0), oneHot (p.monitor, 1), oneHot (p.monitor, 2)
+            oneHot (p.monitor, 0), oneHot (p.monitor, 1), oneHot (p.monitor, 2),
+            p.matchOn ? 1.0 : 0.0,
+            p.matchGainsDb[0] * p.matchAmount, p.matchGainsDb[1] * p.matchAmount, p.matchGainsDb[2] * p.matchAmount,
+            p.matchGainsDb[3] * p.matchAmount, p.matchGainsDb[4] * p.matchAmount, p.matchGainsDb[5] * p.matchAmount,
+            p.matchGainsDb[6] * p.matchAmount, p.matchGainsDb[7] * p.matchAmount, p.matchGainsDb[8] * p.matchAmount,
+            p.matchGainsDb[9] * p.matchAmount
         };
+        static_assert (MatchEq::kBands == 10, "update the match targets above");
         bool anyChange = snap;
         for (int i = 0; i < kNumSmooth; ++i)
         {
@@ -267,6 +281,9 @@ private:
             ch[2].setup (T::bell, std::exp (v (kHmHz)), v (kHmQ), v (kHmDb), fs);
             ch[3].setup (T::highShelf, std::exp (v (kHsHz)), 0.7071, v (kHsDb), fs);
         }
+        for (size_t ch = 0; ch < 2; ++ch)
+            for (int b = 0; b < MatchEq::kBands; ++b)
+                matchEq[ch][(size_t) b].setup (MatchedBiquad::Type::bell, MatchEq::centres[(size_t) b], MatchEq::kQ, v (kMatch0 + b), fs);
         monoBassXo.setup (std::exp (v (kMonoHz)), fs);
         monoBassAp.setup (std::exp (v (kMonoHz)), fs);
 
@@ -312,6 +329,7 @@ private:
         upd (act.eqLR, eqOn && live (kEqSt), [this] { for (size_t c = 0; c < 2; ++c) for (auto& f : eq[c]) f.reset(); });
         upd (act.eqM, eqOn && live (kEqMid), [this] { for (auto& f : eq[2]) f.reset(); });
         upd (act.eqS, eqOn && live (kEqSide), [this] { for (auto& f : eq[3]) f.reset(); });
+        upd (act.match, live (kWetMatch), [this] { for (auto& ch : matchEq) for (auto& f : ch) f.reset(); });
         upd (act.mono, live (kWetMono), [this] { monoBassXo.reset(); monoBassAp.reset(); });
         const bool mbOn = live (kWetMb);
         upd (act.mbLR, mbOn && live (kMbSt), [this] { for (size_t c = 0; c < 2; ++c) { for (auto& f : xo[c]) f.reset(); xoAp[c].reset(); }
@@ -326,7 +344,7 @@ private:
         upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); });
     }
 
-    struct Activity { bool lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, mbLR = false, mbM = false, mbS = false,
+    struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, mbLR = false, mbM = false, mbS = false,
                       dyn = false, glue = false, sat = false, clip = false; } act;
 
     static inline double mix (double dry, double wet, double amt) noexcept { return dry + (wet - dry) * amt; }
@@ -387,6 +405,16 @@ private:
             const double w = v (kWetEq);
             l = mix (l, fl, w);
             r = mix (r, fr, w);
+        }
+
+        // Match EQ: ten broad bells fitted to a reference track's tonal balance
+        if (act.match)
+        {
+            double ml = l, mr = r;
+            for (auto& f : matchEq[0]) ml = f.process (ml);
+            for (auto& f : matchEq[1]) mr = f.process (mr);
+            const double w = v (kWetMatch);
+            l = mix (l, ml, w); r = mix (r, mr, w);
         }
 
         // Stereo: mid/side width plus mono bass. The side channel gets an LR4
@@ -650,6 +678,7 @@ private:
 
     std::array<std::array<Svf, 2>, 2> lowCut;
     std::array<std::array<MatchedBiquad, 4>, 4> eq;       // channels L, R, M, S
+    std::array<std::array<MatchedBiquad, MatchEq::kBands>, 2> matchEq;
     LR4Crossover monoBassXo;
     LR4Allpass monoBassAp;
     std::array<std::array<LR4Crossover, 2>, 4> xo;         // channels L, R, M, S
