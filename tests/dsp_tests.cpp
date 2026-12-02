@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <complex>
 #include <ctime>
+#include <algorithm>
 #include <random>
 #include <string>
 
@@ -551,6 +552,84 @@ static void testMatchEq()
     check (std::abs (d - 2.0) < 0.1, "match EQ in chain: +4 dB band at 50 % amount gives +2 dB at 1 kHz", d);
 }
 
+static void setOrder (ChainParams& p, std::initializer_list<int> mods)
+{
+    p.orderCount = 0;
+    for (int m : mods) p.order[(size_t) p.orderCount++] = m;
+}
+
+static void testChainOrder()
+{
+    const double fs = 48000.0;
+    std::mt19937 rng0 (5); std::normal_distribution<double> nd0 (0.0, 0.25);
+    std::vector<double> srcL (48000 * 2), srcR (srcL.size());
+    for (size_t i = 0; i < srcL.size(); ++i) { srcL[i] = nd0 (rng0); srcR[i] = nd0 (rng0); }
+    auto render = [&] (const ChainParams& p, std::vector<double>& L, std::vector<double>& R)
+    {
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        L = srcL; R = srcR;
+        for (size_t at = 0; at < L.size(); at += 512) c.process (L.data() + at, R.data() + at, (int) std::min<size_t> (512, L.size() - at));
+        return c.getLatencySamples();
+    };
+
+    // 1) Order matters for non-linear stages: a bright EQ before vs after heavy saturation.
+    {
+        auto p = allOff(); p.eqOn = true; p.lowCutOn = false; p.highShelfDb = 9.0; p.satOn = true; p.satDriveDb = 15.0;
+        std::vector<double> a, b, ra, rb;
+        setOrder (p, { modEq, modSat }); render (p, a, ra);
+        setOrder (p, { modSat, modEq }); render (p, b, rb);
+        double diff = 0; for (size_t i = 0; i < a.size(); ++i) diff = std::max (diff, std::abs (a[i] - b[i]));
+        check (diff > 0.05, "EQ->Saturate differs from Saturate->EQ (max sample difference)", diff);
+    }
+    // 2) A module removed from the chain does nothing, even when it's switched on,
+    //    and removing the saturator and clipper keeps the latency (bit-exact delayed input).
+    {
+        auto p = allOff(); p.eqOn = true; p.highShelfDb = 9.0; p.satOn = true; p.satDriveDb = 12.0; p.clipOn = true;
+        setOrder (p, { modStereo, modMulti });
+        std::vector<double> L, R;
+        const int lat = render (p, L, R);
+        double err = 0;
+        for (size_t i = (size_t) lat; i < L.size(); ++i)
+            err = std::max ({ err, std::abs (L[i] - srcL[i - (size_t) lat]), std::abs (R[i] - srcR[i - (size_t) lat]) });
+        MasterChain ref; ref.setParams (allOff()); ref.prepare (fs);
+        check (err == 0.0 && lat == ref.getLatencySamples(), "removed modules (EQ, Saturate, Clipper) are bypassed bit-exactly, same latency", err);
+    }
+    // 3) Reordering, removing and adding while audio plays: no clicks, NaNs or overs.
+    {
+        MasterChain c; ChainParams p; p.limGainDb = 6.0; p.mbOn = true; p.satOn = true; p.dynOn = true; p.clipOn = true;
+        p.highShelfDb = 3.0;
+        c.setParams (p); c.prepare (fs);
+        const double f = 80.0, amp = 0.3;
+        std::vector<double> L (256), R (256);
+        double prev = 0.0, maxJump = 0.0, peak = 0.0; bool finite = true;
+        std::mt19937 rng (17);
+        int n = 0;
+        for (int blk = 0; blk < (int) (fs * 8 / 256); ++blk)
+        {
+            if (blk % 60 == 30)
+            {
+                std::array<int, kNumModules> mods { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
+                std::shuffle (mods.begin(), mods.end(), rng);
+                p.orderCount = 3 + (int) (rng() % 6);
+                for (int i = 0; i < kNumModules; ++i) p.order[(size_t) i] = mods[(size_t) i];
+                c.setParams (p);
+            }
+            for (int i = 0; i < 256; ++i, ++n) { L[(size_t) i] = R[(size_t) i] = amp * std::sin (2 * kPi * f / fs * n); }
+            c.process (L.data(), R.data(), 256);
+            for (int i = 0; i < 256; ++i)
+            {
+                finite &= std::isfinite (L[(size_t) i]);
+                if (n > fs) maxJump = std::max (maxJump, std::abs (L[(size_t) i] - prev));
+                prev = L[(size_t) i];
+                peak = std::max (peak, std::abs (L[(size_t) i]));
+            }
+        }
+        // An 80 Hz tone limited near the ceiling moves at most ~0.01 per sample; a click would be far bigger.
+        check (finite && maxJump < 0.03, "random reordering while playing: no clicks (largest sample-to-sample step)", maxJump);
+        check (peak <= dbToGain (-1.0) + 1e-12, "random reordering while playing: sample peak <= ceiling (dBFS)", gainToDb (peak));
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -567,6 +646,7 @@ int main()
     testClipperAndMonitor();
     testToggleStress();
     testMatchEq();
+    testChainOrder();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

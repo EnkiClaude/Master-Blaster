@@ -76,6 +76,47 @@ int main (int argc, char** argv)
     check (proc.loadUserPreset (file) && std::abs (value ("highShelfDb") - 2.5f) < 0.01f, "user preset loads its values");
     file.deleteFile();
 
+    // Chain order: state save/restore, undo, snapshots, user presets, factory presets
+    {
+        using V = std::vector<int>;
+        const V custom { mb::modSat, mb::modEq, mb::modGlue, mb::modStereo }; // others removed
+        proc.undoManager.beginNewTransaction();
+        proc.setChainOrder (custom);
+        check (proc.getChainOrder() == custom, "chain order set");
+
+        juce::MemoryBlock st;
+        proc.getStateInformation (st);
+        MasterBlasterProcessor p3;
+        p3.setStateInformation (st.getData(), (int) st.getSize());
+        check (p3.getChainOrder() == custom, "chain order survives a session save/restore");
+
+        proc.undoManager.beginNewTransaction();
+        proc.setChainOrder (MasterBlasterProcessor::defaultChainOrder());
+        proc.undoManager.beginNewTransaction();
+        proc.undoManager.undo();
+        check (proc.getChainOrder() == custom, "undo restores the previous chain order");
+
+        check (proc.saveUserPreset ("__mb_order__"), "user preset with custom order saved");
+        proc.setChainOrder (MasterBlasterProcessor::defaultChainOrder());
+        const auto f = MasterBlasterProcessor::userPresetFolder().getChildFile ("__mb_order__.mbpreset");
+        check (proc.loadUserPreset (f) && proc.getChainOrder() == custom, "user preset restores its chain order");
+        f.deleteFile();
+
+        const int other = (proc.getActiveSnapshot() + 1) % 4;
+        const int here = proc.getActiveSnapshot();
+        proc.selectSnapshot (other);           // copies the custom order into the new slot
+        proc.setChainOrder (MasterBlasterProcessor::defaultChainOrder());
+        proc.selectSnapshot (here);
+        check (proc.getChainOrder() == custom, "snapshot recalls its chain order");
+        proc.selectSnapshot (other);
+        check (proc.getChainOrder() == MasterBlasterProcessor::defaultChainOrder(), "other snapshot keeps its own order");
+        proc.selectSnapshot (here);
+
+        proc.setCurrentProgram (0);
+        check (proc.getChainOrder() == MasterBlasterProcessor::defaultChainOrder(), "factory preset restores the standard order");
+        feed (50); // let the audio thread pick it up
+    }
+
     juce::MemoryBlock mb;
     proc.getStateInformation (mb);
     MasterBlasterProcessor proc2;
@@ -126,6 +167,8 @@ int main (int argc, char** argv)
         }
         wav.deleteFile();
     }
+    // For the screenshot: a rearranged chain with the clipper removed.
+    proc.setChainOrder ({ mb::modEq, mb::modMatch, mb::modDynEq, mb::modMulti, mb::modStereo, mb::modSat, mb::modGlue });
     // Keep audio flowing while the editor runs so the analyzer and meters fill in.
     for (int i = 0; i < 60; ++i)
     {

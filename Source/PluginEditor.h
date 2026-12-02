@@ -85,6 +85,8 @@ public:
     void addChoice (const juce::String& id, const juce::String& label);
     void addSpacer();
     void setHeaderComponent (std::unique_ptr<juce::Component> c, int width);
+    void setRemoved (bool r) { if (r != removed) { removed = r; setAlpha (r ? 0.55f : 1.0f); repaint(); } }
+    void paintOverChildren (juce::Graphics&) override;
     int preferredWidth() const { return columns * cellW + 2 * pad; }
     int preferredHeight() const;
     void paint (juce::Graphics&) override;
@@ -100,6 +102,7 @@ private:
     std::vector<std::unique_ptr<juce::Component>> items;
     std::unique_ptr<juce::Component> header;
     int headerW = 0;
+    bool removed = false;
 };
 
 // Long-term average spectrum of the output, an optional reference track's
@@ -141,6 +144,39 @@ private:
     std::unique_ptr<juce::FileChooser> chooser;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>> (true);
     juce::Rectangle<float> plot;
+};
+
+// The processing order: drag a block to move it, x to remove it, "+ Add" to put a
+// removed module back, "Reset" for the standard order. The fixed stages (input,
+// drive, limiter, output) are shown greyed out at either end.
+class ChainStrip : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+{
+public:
+    explicit ChainStrip (MasterBlasterProcessor&);
+    void paint (juce::Graphics&) override;
+    void resized() override;
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hoverX = -1; hoverChip = -1; repaint(); }
+
+private:
+    void timerCallback() override;
+    void layoutChips();
+    int chipAt (juce::Point<float> p) const;
+    bool onCross (int chip, juce::Point<float> p) const;
+    int insertIndexFor (float x) const;
+    void showAddMenu();
+
+    MasterBlasterProcessor& proc;
+    std::vector<int> order;
+    std::vector<juce::Rectangle<float>> chips;
+    juce::Rectangle<float> chipArea, startArea, endArea;
+    juce::TextButton addButton { "+ Add" }, resetButton { "Reset" };
+    int dragChip = -1, hoverChip = -1;
+    float dragX = 0.0f, hoverX = -1.0f;
+    bool dragging = false;
 };
 
 // Loudness, peak, correlation and gain-reduction readouts, with Auto Match.
@@ -199,6 +235,7 @@ private:
     mbgui::Panel eq, stereo, sat, mb, dyn, glue, clip, lim;
     mbgui::Analyzer analyzer;
     mbgui::MeterPanel meters;
+    mbgui::ChainStrip chainStrip;
 
     juce::ComboBox presetBox;
     juce::TextButton saveButton { "Save" }, undoButton { "Undo" }, redoButton { "Redo" };
@@ -208,7 +245,7 @@ private:
     std::unique_ptr<juce::AlertWindow> saveDialog;
 
     int baseW = 0, baseH = 0, leftW = 0, rowH = 0;
-    static constexpr int headerH = 50, gap = 8, analyzerH = 230, metersW = 300;
+    static constexpr int headerH = 50, chainH = 40, gap = 8, analyzerH = 230, metersW = 300;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MasterBlasterEditor)
 };

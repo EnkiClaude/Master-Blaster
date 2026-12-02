@@ -33,7 +33,33 @@ This guide is written for musicians, not engineers. You don't need to understand
 
 ---
 
-## 3. What each section does
+## 3. The Chain bar: choose the order
+
+The **Chain** bar under the header shows the order your audio flows through, left to right:
+
+**Input → [your effects, in order] → Drive → Limiter → Output**
+
+* **Move an effect:** drag its block left or right. An orange line shows where it will land.
+* **Remove an effect:** click the **×** on its block. Its panel shows "Not in the chain" and it stops processing (and uses no CPU).
+* **Put one back:** click **+ Add** and pick it. It's added at the end of your effects; drag it where you want.
+* **Reset** puts everything back in the standard order.
+
+Blocks marked **(off)** are in the chain but switched off with their panel's ON button. "Removed" takes an effect out of the path completely; "off" leaves it in place, ready to switch on.
+
+**Drive → Limiter → Output always stay last.** The limiter has to be the final stage, or it couldn't guarantee your ceiling, and the meters, Bypass/Delta and dither come after it.
+
+Rearranging while music plays is safe: the sound dips for about 15 ms while the change is made, with no clicks. The order is saved with your project, in your own presets and in the A/B/C/D snapshots, and Undo works. Factory presets use the standard order.
+
+**Ideas to try**
+* **Saturate before Glue Comp:** the compressor tames the saturation's peaks, for a smoother and denser sound.
+* **Glue Comp before Multiband:** the bands then only handle what the glue didn't.
+* **Dynamic EQ first:** fix harsh or boomy notes before anything else reacts to them.
+* **Clipper earlier in the chain:** a grittier, more aggressive character.
+* **EQ after the compressors:** your tone changes don't alter how hard they work.
+
+The standard order (EQ → Match EQ → Stereo → Multiband → Dynamic EQ → Glue Comp → Saturate → Clipper) is a safe, classic mastering order. Start there if you're unsure.
+
+## 4. What each section does
 
 Every section has an **ON** button in its top-right corner. Turning a section off fades it out smoothly (no clicks) and dims its controls. Hover over any control for a short explanation. **Double-click** a knob to reset it, or **click its number** to type a value (for example `3.5k`).
 
@@ -102,7 +128,7 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 
 ---
 
-## 4. Checking your master
+## 5. Checking your master
 
 ### The buttons above the meters
 * **Bypass:** hear the original at the *same loudness* as the processed version. This is the honest comparison, because louder always *sounds* better.
@@ -133,7 +159,7 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 
 ---
 
-## 5. Handy extras
+## 6. Handy extras
 * **A / B / C / D:** four snapshots of all settings. Click a letter to store the current settings there and switch. Great for comparing two ideas.
 * **Undo / Redo:** for every change, including presets and Auto Match.
 * **Save:** stores your own presets; they appear under *User* in the preset menu.
@@ -141,7 +167,7 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 
 ---
 
-## 6. Common recipes
+## 7. Common recipes
 
 | Goal | Try |
 |---|---|
@@ -155,7 +181,7 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 
 ---
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 * **I don't see the plugin:** restart your music app and run its plugin rescan. On a Mac, make sure the installer finished (see the first-time note in section 1).
 * **It sounds distorted:** lower **Drive**, or turn the **Clipper** Level up (towards +3 dB), and check **Delta**.
 * **It pumps or breathes:** lower the Glue Comp's ratio or raise its threshold, turn on **Auto Rel**, and raise **SC HPF**.

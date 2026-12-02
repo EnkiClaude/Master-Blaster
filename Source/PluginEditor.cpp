@@ -220,6 +220,17 @@ void Panel::paint (Graphics& g)
     g.drawText (title.toUpperCase(), Rectangle<int> (pad + 2, 0, getWidth(), titleH), Justification::centredLeft);
 }
 
+void Panel::paintOverChildren (Graphics& g)
+{
+    if (! removed) return;
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (colours::bg.withAlpha (0.55f));
+    g.fillRoundedRectangle (r.withTrimmedTop ((float) titleH), 6.0f);
+    g.setColour (colours::accent2);
+    g.setFont (FontOptions (13.0f, Font::bold));
+    g.drawFittedText ("Not in the chain\n(+ Add, top bar)", getLocalBounds().withTrimmedTop (titleH).reduced (6, 0), Justification::centred, 2);
+}
+
 void Panel::resized()
 {
     if (power) power->setBounds (getWidth() - pad - 40, 6, 40, 18);
@@ -570,6 +581,254 @@ void Analyzer::computeReference (File file)
     });
 }
 
+
+//==============================================================================
+ChainStrip::ChainStrip (MasterBlasterProcessor& p) : proc (p)
+{
+    addAndMakeVisible (addButton);
+    addAndMakeVisible (resetButton);
+    addButton.setTooltip ("Put a removed module back into the chain (it goes at the end; drag it where you want).");
+    resetButton.setTooltip ("Restore the standard order with every module in the chain.");
+    addButton.onClick = [this] { showAddMenu(); };
+    resetButton.onClick = [this]
+    {
+        proc.undoManager.beginNewTransaction();
+        proc.setChainOrder (MasterBlasterProcessor::defaultChainOrder());
+    };
+    setTooltip ("Processing order, left to right. Drag a block to move it; click x to remove it. "
+                "Input comes first; Drive, Limiter and output always come last so the ceiling is guaranteed.");
+    order = proc.getChainOrder();
+    startTimerHz (10);
+}
+
+void ChainStrip::timerCallback()
+{
+    // Pick up changes made elsewhere: undo/redo, presets, snapshots, session reload.
+    if (! dragging)
+    {
+        const auto o = proc.getChainOrder();
+        if (o != order) { order = o; layoutChips(); repaint(); }
+        addButton.setEnabled ((int) order.size() < mb::kNumModules);
+    }
+}
+
+void ChainStrip::resized()
+{
+    auto r = getLocalBounds().reduced (8, 6);
+    resetButton.setBounds (r.removeFromRight (64));
+    r.removeFromRight (6);
+    addButton.setBounds (r.removeFromRight (72));
+    r.removeFromRight (10);
+    r.removeFromLeft (58); // "CHAIN" label
+    startArea = r.removeFromLeft (62).toFloat();
+    endArea = r.removeFromRight (196).toFloat();
+    chipArea = r.toFloat();
+    layoutChips();
+}
+
+void ChainStrip::layoutChips()
+{
+    chips.clear();
+    const int n = (int) order.size();
+    if (n == 0) return;
+    const float arrow = 16.0f;
+    const float w = jmin (118.0f, (chipArea.getWidth() - arrow * (float) (n + 1)) / (float) n);
+    float x = chipArea.getX() + arrow;
+    for (int i = 0; i < n; ++i)
+    {
+        chips.push_back ({ x, chipArea.getY(), w, chipArea.getHeight() });
+        x += w + arrow;
+    }
+}
+
+int ChainStrip::chipAt (Point<float> p) const
+{
+    for (size_t i = 0; i < chips.size(); ++i) if (chips[i].contains (p)) return (int) i;
+    return -1;
+}
+
+bool ChainStrip::onCross (int chip, Point<float> p) const
+{
+    return chip >= 0 && p.x > chips[(size_t) chip].getRight() - 20.0f;
+}
+
+int ChainStrip::insertIndexFor (float x) const
+{
+    int idx = 0;
+    for (size_t i = 0; i < chips.size(); ++i)
+        if ((int) i != dragChip && x > chips[i].getCentreX()) ++idx;
+    return idx;
+}
+
+void ChainStrip::mouseMove (const MouseEvent& e)
+{
+    hoverChip = chipAt (e.position);
+    hoverX = e.position.x;
+    setMouseCursor (hoverChip >= 0 && ! onCross (hoverChip, e.position) ? MouseCursor::DraggingHandCursor : MouseCursor::NormalCursor);
+    repaint();
+}
+
+void ChainStrip::mouseDown (const MouseEvent& e)
+{
+    const int c = chipAt (e.position);
+    if (c < 0) return;
+    if (onCross (c, e.position))
+    {
+        auto o = order;
+        o.erase (o.begin() + c);
+        proc.undoManager.beginNewTransaction();
+        proc.setChainOrder (o);
+        order = o; layoutChips(); repaint();
+        return;
+    }
+    dragChip = c;
+    dragX = e.position.x;
+}
+
+void ChainStrip::mouseDrag (const MouseEvent& e)
+{
+    if (dragChip < 0) return;
+    if (! dragging && e.getDistanceFromDragStart() > 3) dragging = true;
+    dragX = e.position.x;
+    repaint();
+}
+
+void ChainStrip::mouseUp (const MouseEvent& e)
+{
+    if (dragChip >= 0 && dragging)
+    {
+        auto o = order;
+        const int moved = o[(size_t) dragChip];
+        o.erase (o.begin() + dragChip);
+        const int idx = jlimit (0, (int) o.size(), insertIndexFor (e.position.x));
+        o.insert (o.begin() + idx, moved);
+        if (o != order)
+        {
+            proc.undoManager.beginNewTransaction();
+            proc.setChainOrder (o);
+            order = o;
+        }
+    }
+    dragChip = -1;
+    dragging = false;
+    layoutChips();
+    repaint();
+}
+
+void ChainStrip::showAddMenu()
+{
+    PopupMenu m;
+    for (int mod = 0; mod < mb::kNumModules; ++mod)
+        if (std::find (order.begin(), order.end(), mod) == order.end())
+            m.addItem (mod + 1, mb::moduleName (mod));
+    if (m.getNumItems() == 0) return;
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&addButton), [safe = SafePointer<ChainStrip> (this)] (int result)
+    {
+        if (safe == nullptr || result <= 0) return;
+        auto o = safe->proc.getChainOrder();
+        o.push_back (result - 1);
+        safe->proc.undoManager.beginNewTransaction();
+        safe->proc.setChainOrder (o);
+        safe->order = o;
+        safe->layoutChips();
+        safe->repaint();
+    });
+}
+
+void ChainStrip::paint (Graphics& g)
+{
+    const auto r = getLocalBounds().toFloat().reduced (0.5f);
+    g.setColour (colours::panel);
+    g.fillRoundedRectangle (r, 6.0f);
+    g.setColour (colours::panelEdge);
+    g.drawRoundedRectangle (r, 6.0f, 1.0f);
+    g.setColour (colours::text);
+    g.setFont (FontOptions (13.0f, Font::bold));
+    g.drawText ("CHAIN", getLocalBounds().reduced (10, 0).removeFromLeft (56), Justification::centredLeft);
+
+    auto fixedChip = [&] (Rectangle<float> b, const String& t)
+    {
+        g.setColour (colours::bg);
+        g.fillRoundedRectangle (b, 4.0f);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawFittedText (t, b.toNearestInt().reduced (4, 0), Justification::centred, 1);
+    };
+    auto arrowAt = [&] (float x, float y)
+    {
+        g.setColour (colours::dim);
+        Path a;
+        a.addTriangle (x - 3.0f, y - 4.0f, x - 3.0f, y + 4.0f, x + 4.0f, y);
+        g.fillPath (a);
+    };
+    const float cy = chipArea.getCentreY();
+    fixedChip (startArea, "Input");
+    {
+        // Drive -> Limiter -> Output (fixed)
+        auto e = endArea;
+        const float w = (e.getWidth() - 2 * 14.0f) / 3.0f;
+        const char* names[] { "Drive", "Limiter", "Output" };
+        for (int i = 0; i < 3; ++i)
+        {
+            if (i > 0) { arrowAt (e.getX() + 7.0f, cy); e.removeFromLeft (14.0f); }
+            fixedChip (e.removeFromLeft (w), names[i]);
+        }
+    }
+    if (chips.empty())
+    {
+        arrowAt (chipArea.getX() + 8.0f, cy);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (12.0f));
+        g.drawText ("(all modules removed: use + Add)", chipArea.withTrimmedLeft (24.0f).toNearestInt(), Justification::centredLeft);
+    }
+    for (size_t i = 0; i < chips.size(); ++i)
+    {
+        arrowAt (chips[i].getX() - 8.0f, cy);
+        if (i + 1 == chips.size()) arrowAt (chips[i].getRight() + 8.0f, cy);
+    }
+
+    // Insertion marker while dragging
+    if (dragging && dragChip >= 0)
+    {
+        const int idx = insertIndexFor (dragX);
+        float mx;
+        std::vector<Rectangle<float>> others;
+        for (size_t i = 0; i < chips.size(); ++i) if ((int) i != dragChip) others.push_back (chips[i]);
+        if (others.empty()) mx = chipArea.getX() + 8.0f;
+        else if (idx >= (int) others.size()) mx = others.back().getRight() + 8.0f;
+        else mx = others[(size_t) idx].getX() - 8.0f;
+        g.setColour (colours::accent2);
+        g.fillRect (mx - 1.5f, chipArea.getY() - 2.0f, 3.0f, chipArea.getHeight() + 4.0f);
+    }
+
+    auto& s = proc.state;
+    auto moduleOn = [&s] (int m)
+    {
+        const char* ids[] { "eqOn", "matchOn", "stereoOn", "mbOn", "dynOn", "compOn", "satOn", "clipOn" };
+        return s.getRawParameterValue (ids[m])->load() > 0.5f;
+    };
+    for (size_t i = 0; i < chips.size(); ++i)
+    {
+        auto b = chips[i];
+        if (dragging && (int) i == dragChip) b.setX (dragX - b.getWidth() * 0.5f);
+        const bool on = moduleOn (order[i]);
+        g.setColour (on ? colours::accent.withAlpha (0.16f) : colours::bg);
+        g.fillRoundedRectangle (b, 4.0f);
+        g.setColour (dragging && (int) i == dragChip ? colours::accent2 : (on ? colours::accent : colours::panelEdge));
+        g.drawRoundedRectangle (b.reduced (0.5f), 4.0f, 1.2f);
+        g.setColour (on ? colours::text : colours::dim);
+        g.setFont (FontOptions (12.0f));
+        g.drawFittedText (String (mb::moduleName (order[i])) + (on ? "" : " (off)"), b.toNearestInt().withTrimmedRight (18).reduced (6, 0),
+                          Justification::centredLeft, 1);
+        // remove "x"
+        const bool hot = (int) i == hoverChip && hoverX > b.getRight() - 20.0f;
+        g.setColour (hot ? colours::warn : colours::dim);
+        const auto cx = b.getRight() - 10.0f, cyy = b.getCentreY();
+        g.drawLine (cx - 3.5f, cyy - 3.5f, cx + 3.5f, cyy + 3.5f, 1.5f);
+        g.drawLine (cx - 3.5f, cyy + 3.5f, cx + 3.5f, cyy - 3.5f, 1.5f);
+    }
+}
+
 //==============================================================================
 MeterPanel::MeterPanel (MasterBlasterProcessor& p) : proc (p), target (p.state, "targetLufs", "Target")
 {
@@ -875,7 +1134,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
       clip (p.state, "Clipper", "clipOn", 2),
       lim (p.state, "Limiter", "limOn", 4),
       analyzer (p),
-      meters (p)
+      meters (p),
+      chainStrip (p)
 {
     // Row 1: frequencies and Qs; row 2: the matching gains underneath.
     eq.addKnob ("inGain", "Input");
@@ -1003,7 +1263,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     for (auto* c : std::initializer_list<Component*> { &presetBox, &saveButton, &undoButton, &redoButton, &bypassButton, &deltaButton, &monoButton, &sideButton })
         content.addAndMakeVisible (c);
 
-    for (auto* c : std::initializer_list<Component*> { &eq, &stereo, &sat, &mb, &dyn, &glue, &clip, &lim, &analyzer, &meters })
+    for (auto* c : std::initializer_list<Component*> { &eq, &stereo, &sat, &mb, &dyn, &glue, &clip, &lim, &analyzer, &meters, &chainStrip })
         content.addAndMakeVisible (c);
     addAndMakeVisible (content);
     setLookAndFeel (&lnf); // after the children exist, so they all pick it up
@@ -1013,7 +1273,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     leftW = jmax (eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth());
     rowH = std::max ({ eq.preferredHeight(), lim.preferredHeight(), mb.preferredHeight(), glue.preferredHeight(), dyn.preferredHeight() });
     baseW = gap + leftW + gap + metersW + gap;
-    baseH = headerH + 3 * (rowH + gap) + analyzerH + gap;
+    baseH = headerH + chainH + gap + 3 * (rowH + gap) + analyzerH + gap;
 
     refreshPresetMenu();
     setResizable (true, true);
@@ -1037,6 +1297,17 @@ void MasterBlasterEditor::mouseDown (const MouseEvent& e)
 
 void MasterBlasterEditor::timerCallback()
 {
+    {
+        const auto order = proc.getChainOrder();
+        auto inChain = [&order] (int m) { return std::find (order.begin(), order.end(), m) != order.end(); };
+        eq.setRemoved (! inChain (mb::modEq));
+        stereo.setRemoved (! inChain (mb::modStereo));
+        mb.setRemoved (! inChain (mb::modMulti));
+        dyn.setRemoved (! inChain (mb::modDynEq));
+        glue.setRemoved (! inChain (mb::modGlue));
+        sat.setRemoved (! inChain (mb::modSat));
+        clip.setRemoved (! inChain (mb::modClip));
+    }
     undoButton.setEnabled (proc.undoManager.canUndo());
     redoButton.setEnabled (proc.undoManager.canRedo());
     for (int i = 0; i < 4; ++i)
@@ -1153,10 +1424,11 @@ void MasterBlasterEditor::resized()
             ++i;
         }
     };
-    int y = headerH;
+    chainStrip.setBounds (gap, headerH, baseW - 2 * gap, chainH);
+    int y = headerH + chainH + gap;
     placeRow ({ &eq, &lim }, y);            y += rowH + gap;
     placeRow ({ &mb, &glue }, y);           y += rowH + gap;
     placeRow ({ &dyn, &stereo, &sat, &clip }, y);  y += rowH + gap;
     analyzer.setBounds (gap, y, leftW, analyzerH);
-    meters.setBounds (gap + leftW + gap, headerH, metersW, baseH - headerH - gap);
+    meters.setBounds (gap + leftW + gap, headerH + chainH + gap, metersW, baseH - headerH - chainH - 2 * gap);
 }

@@ -8,6 +8,8 @@ MasterBlasterProcessor::MasterBlasterProcessor()
       state (*this, &undoManager, "MasterBlaster", mbp::createLayout()),
       reader (state)
 {
+    state.state.addListener (this);
+    syncOrderFromState();
     reader.read (params);
     chain.setParams (params);
 }
@@ -23,6 +25,11 @@ void MasterBlasterProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 {
     currentSampleRate = sampleRate;
     reader.read (params);
+    {
+        const uint64_t packed = packedOrder.load (std::memory_order_acquire);
+        params.orderCount = (int) (packed >> 56);
+        for (int i = 0; i < mb::kNumModules; ++i) params.order[(size_t) i] = (int) ((packed >> (4 * i)) & 0xF);
+    }
     chain.setParams (params);
     chain.prepare (sampleRate);
     scratch.setSize (2, juce::jmax (512, samplesPerBlock), false, true, false);
@@ -41,6 +48,11 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
 
     reader.read (params);
     params.compare = compare.load (std::memory_order_relaxed);
+    {
+        const uint64_t packed = packedOrder.load (std::memory_order_acquire);
+        params.orderCount = (int) (packed >> 56);
+        for (int i = 0; i < mb::kNumModules; ++i) params.order[(size_t) i] = (int) ((packed >> (4 * i)) & 0xF);
+    }
     params.monitor = monitor.load (std::memory_order_relaxed);
     chain.setParams (params);
     if (chain.applyLookaheadIfChanged()) setLatencySamples (chain.getLatencySamples());
@@ -152,6 +164,7 @@ void MasterBlasterProcessor::setStateInformation (const void* data, int sizeInBy
             currentPresetName = tree.getProperty ("presetName", "Default").toString();
             tree.removeChild (tree.getChildWithName ("Snapshots"), nullptr);
             state.replaceState (tree);
+            syncOrderFromState();
             // replaceState only notifies parameters whose stored value changed. A bool or
             // choice parameter set to an in-between normalised value (0.58, say) has the same
             // stored value as the saved one, so it would keep the stray value. Push every
@@ -166,6 +179,65 @@ void MasterBlasterProcessor::setStateInformation (const void* data, int sizeInBy
                 }
             undoManager.clearUndoHistory();
         }
+}
+
+//==============================================================================
+std::vector<int> MasterBlasterProcessor::defaultChainOrder()
+{
+    std::vector<int> v;
+    for (int m = 0; m < mb::kNumModules; ++m) v.push_back (m);
+    return v;
+}
+
+juce::String MasterBlasterProcessor::orderToString (const std::vector<int>& order)
+{
+    juce::StringArray parts;
+    for (int m : order) parts.add (juce::String (m));
+    return parts.joinIntoString (",");
+}
+
+std::vector<int> MasterBlasterProcessor::orderFromString (const juce::String& text)
+{
+    std::vector<int> order;
+    bool seen[mb::kNumModules] {};
+    for (auto& t : juce::StringArray::fromTokens (text, ",", ""))
+    {
+        const int m = t.trim().getIntValue();
+        if (t.trim().containsOnly ("0123456789") && t.trim().isNotEmpty() && m >= 0 && m < mb::kNumModules && ! seen[m])
+        {
+            seen[m] = true;
+            order.push_back (m);
+        }
+    }
+    return order;
+}
+
+std::vector<int> MasterBlasterProcessor::getChainOrder() const
+{
+    const auto prop = state.state.getProperty ("chainOrder");
+    return prop.isVoid() ? defaultChainOrder() : orderFromString (prop.toString());
+}
+
+void MasterBlasterProcessor::setChainOrder (const std::vector<int>& order)
+{
+    std::vector<int> clean;
+    for (int m : order)
+        if (m >= 0 && m < mb::kNumModules && std::find (clean.begin(), clean.end(), m) == clean.end()) clean.push_back (m);
+    state.state.setProperty ("chainOrder", orderToString (clean), &undoManager); // listener updates the audio thread
+    syncOrderFromState();
+}
+
+void MasterBlasterProcessor::syncOrderFromState()
+{
+    const auto order = getChainOrder();
+    uint64_t packed = (uint64_t) order.size() << 56;
+    for (size_t i = 0; i < order.size(); ++i) packed |= (uint64_t) order[i] << (4 * i);
+    packedOrder.store (packed, std::memory_order_release);
+}
+
+void MasterBlasterProcessor::valueTreePropertyChanged (juce::ValueTree& tree, const juce::Identifier& id)
+{
+    if (tree == state.state && id == juce::Identifier ("chainOrder")) syncOrderFromState();
 }
 
 //==============================================================================
@@ -205,6 +277,7 @@ void MasterBlasterProcessor::loadFactoryPreset (int index)
     std::map<juce::String, float> values;
     for (const auto& [id, v] : list[(size_t) index].values) values[id] = v;
     applyValues (values, true, true);
+    setChainOrder (defaultChainOrder());
     currentProgram = index;
     currentPresetName = list[(size_t) index].name;
 }
@@ -230,6 +303,7 @@ bool MasterBlasterProcessor::saveUserPreset (const juce::String& name)
     if (! folder.createDirectory()) return false;
     juce::XmlElement xml ("MasterBlasterPreset");
     xml.setAttribute ("name", name.trim());
+    xml.setAttribute ("chainOrder", orderToString (getChainOrder()));
     for (const auto& [id, v] : currentValues())
     {
         auto* e = xml.createNewChildElement ("Param");
@@ -249,6 +323,7 @@ bool MasterBlasterProcessor::loadUserPreset (const juce::File& file)
     for (auto* e : xml->getChildWithTagNameIterator ("Param"))
         values[e->getStringAttribute ("id")] = (float) e->getDoubleAttribute ("value");
     applyValues (values, true);
+    setChainOrder (xml->hasAttribute ("chainOrder") ? orderFromString (xml->getStringAttribute ("chainOrder")) : defaultChainOrder());
     currentPresetName = xml->getStringAttribute ("name", file.getFileNameWithoutExtension());
     return true;
 }
@@ -267,17 +342,30 @@ static std::map<juce::String, float> treeToValues (const juce::ValueTree& t)
     for (int i = 0; i < t.getNumProperties(); ++i)
     {
         const auto name = t.getPropertyName (i);
+        if (name.toString().startsWith ("__")) continue; // non-parameter data (the chain order)
         values[name.toString()] = (float) t.getProperty (name);
     }
     return values;
 }
 
+juce::ValueTree MasterBlasterProcessor::currentSnapshot() const
+{
+    auto t = valuesToTree (currentValues());
+    t.setProperty ("__chainOrder", orderToString (getChainOrder()), nullptr);
+    return t;
+}
+
 void MasterBlasterProcessor::selectSnapshot (int slot)
 {
     if (! juce::isPositiveAndBelow (slot, 4) || slot == activeSnapshot) return;
-    snapshots[(size_t) activeSnapshot] = valuesToTree (currentValues());
-    if (snapshots[(size_t) slot].isValid()) applyValues (treeToValues (snapshots[(size_t) slot]), false);
-    else snapshots[(size_t) slot] = valuesToTree (currentValues());
+    snapshots[(size_t) activeSnapshot] = currentSnapshot();
+    if (snapshots[(size_t) slot].isValid())
+    {
+        const auto& snap = snapshots[(size_t) slot];
+        applyValues (treeToValues (snap), false);
+        setChainOrder (snap.hasProperty ("__chainOrder") ? orderFromString (snap.getProperty ("__chainOrder").toString()) : defaultChainOrder());
+    }
+    else snapshots[(size_t) slot] = currentSnapshot();
     activeSnapshot = slot;
 }
 
@@ -288,7 +376,7 @@ juce::ValueTree MasterBlasterProcessor::snapshotsToTree() const
     for (int i = 0; i < 4; ++i)
     {
         // The active slot always holds the live settings.
-        auto snap = i == activeSnapshot ? valuesToTree (currentValues()) : snapshots[(size_t) i];
+        auto snap = i == activeSnapshot ? currentSnapshot() : snapshots[(size_t) i];
         if (snap.isValid()) t.appendChild (snap.createCopy().setProperty ("slot", i, nullptr), nullptr);
     }
     return t;

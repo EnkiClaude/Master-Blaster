@@ -20,8 +20,23 @@
 
 namespace mb
 {
+// The reorderable modules. The input trim comes first; the drive, limiter,
+// meters, compare/monitor and dither always come last (the limiter must be
+// the final stage to guarantee the true-peak ceiling).
+enum ChainModule { modEq = 0, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip, kNumModules };
+inline const char* moduleName (int m)
+{
+    static const char* names[] { "EQ", "Match EQ", "Stereo", "Multiband", "Dynamic EQ", "Glue Comp", "Saturate", "Clipper" };
+    return (m >= 0 && m < kNumModules) ? names[m] : "?";
+}
+
 struct ChainParams
 {
+    // Processing order: the first orderCount entries of `order` are the modules in
+    // the chain, in order. A module that isn't listed is removed (it doesn't process).
+    std::array<int, kNumModules> order { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
+    int orderCount = kNumModules;
+
     double inputGainDb = 0.0;
 
     bool eqOn = true;
@@ -111,6 +126,8 @@ public:
         for (auto& d : dryDelay) { d.prepare (maxLatency); d.setDelay (getLatencySamples()); }
         setupKWeighting (sr);
         autoMakeupCoef = msToCoef (2500.0, sr);
+        duckStep = 1.0 / std::max (1.0, 0.005 * sr); // 5 ms down, 5 ms up when the order changes
+        adoptOrder();
         matchCoef = msToCoef (3000.0, sr);
         corrDecay = msToCoef (300.0, sr);
         reset();
@@ -147,9 +164,15 @@ public:
         corrXY = 0.0; corrXX = corrYY = 1e-12;
         autoMakeupDb = 0.0;
         eDry = eWet = 0.0; matchGain = 1.0;
+        duck = 1.0; duckState = 0; duckPhase = 0.0;
     }
 
-    void setParams (const ChainParams& p) noexcept { params = p; }
+    void setParams (const ChainParams& p) noexcept
+    {
+        params = p;
+        params.orderCount = std::clamp (params.orderCount, 0, (int) kNumModules);
+        if (! sameOrder()) orderPending = true;
+    }
     const ChainParams& getParams() const noexcept { return params; }
 
     // Saturator and clipper each add the oversampler's (small) delay, then the limiter's lookahead.
@@ -179,6 +202,7 @@ public:
         for (int start = 0; start < n; start += kChunk)
         {
             const int len = std::min (kChunk, n - start);
+            if (orderPending && duckState == 0) duckState = 1;
             updateCoefficients (false);
             for (int i = start; i < start + len; ++i)
             {
@@ -235,15 +259,15 @@ private:
             dbToGain (p.bandGainDb[0]), dbToGain (p.bandGainDb[1]), dbToGain (p.bandGainDb[2]),
             dbToGain (p.compMakeupDb), p.compMix, dbToGain (p.satDriveDb), p.satWarmth, p.satMix,
             dbToGain (p.limGainDb), std::log (p.dynHz[0]), std::log (p.dynHz[1]), p.dynQ[0], p.dynQ[1],
-            dbToGain (p.limCeilingDb + p.clipLevelDb), p.clipSoftness, p.clipOn ? 1.0 : 0.0,
-            p.eqOn ? 1.0 : 0.0, (p.eqOn && p.lowCutOn) ? 1.0 : 0.0, p.stereoOn ? 1.0 : 0.0,
-            (p.stereoOn && p.monoBassOn) ? 1.0 : 0.0, p.mbOn ? 1.0 : 0.0, p.dynOn ? 1.0 : 0.0, p.compOn ? 1.0 : 0.0,
-            p.satOn ? 1.0 : 0.0, (p.compOn && p.compAutoMakeup) ? 1.0 : 0.0,
+            dbToGain (p.limCeilingDb + p.clipLevelDb), p.clipSoftness, on (modClip, p.clipOn),
+            on (modEq, p.eqOn), on (modEq, p.eqOn && p.lowCutOn), on (modStereo, p.stereoOn),
+            on (modStereo, p.stereoOn && p.monoBassOn), on (modMulti, p.mbOn), on (modDynEq, p.dynOn), on (modGlue, p.compOn),
+            on (modSat, p.satOn), on (modGlue, p.compOn && p.compAutoMakeup),
             oneHot (p.eqMode, 0), oneHot (p.eqMode, 1), oneHot (p.eqMode, 2),
             oneHot (p.mbMode, 0), oneHot (p.mbMode, 1), oneHot (p.mbMode, 2),
             oneHot (p.compare, 0), oneHot (p.compare, 1), oneHot (p.compare, 2),
             oneHot (p.monitor, 0), oneHot (p.monitor, 1), oneHot (p.monitor, 2),
-            p.matchOn ? 1.0 : 0.0,
+            on (modMatch, p.matchOn),
             p.matchGainsDb[0] * p.matchAmount, p.matchGainsDb[1] * p.matchAmount, p.matchGainsDb[2] * p.matchAmount,
             p.matchGainsDb[3] * p.matchAmount, p.matchGainsDb[4] * p.matchAmount, p.matchGainsDb[5] * p.matchAmount,
             p.matchGainsDb[6] * p.matchAmount, p.matchGainsDb[7] * p.matchAmount, p.matchGainsDb[8] * p.matchAmount,
@@ -347,6 +371,61 @@ private:
     struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, mbLR = false, mbM = false, mbS = false,
                       dyn = false, glue = false, sat = false, clip = false; } act;
 
+    // ---- Chain order ------------------------------------------------------------
+    std::array<int, kNumModules> activeOrder { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
+    int activeCount = kNumModules;
+    bool orderPending = false;
+    double duck = 1.0, duckStep = 1.0 / 240.0, duckPhase = 0.0;
+    int duckState = 0; // 0 idle, 1 fading out, 3 holding silence, 2 fading in
+
+    bool inActive (int m) const noexcept
+    {
+        for (int i = 0; i < activeCount; ++i) if (activeOrder[(size_t) i] == m) return true;
+        return false;
+    }
+    double on (int m, bool enabled) const noexcept { return enabled && inActive (m) ? 1.0 : 0.0; }
+    bool sameOrder() const noexcept
+    {
+        if (params.orderCount != activeCount) return false;
+        for (int i = 0; i < activeCount; ++i) if (params.order[(size_t) i] != activeOrder[(size_t) i]) return false;
+        return true;
+    }
+
+    // Switches to the requested order. Called with the output fully ducked (or before playback starts).
+    void adoptOrder() noexcept
+    {
+        activeCount = params.orderCount;
+        for (int i = 0; i < kNumModules; ++i) activeOrder[(size_t) i] = params.order[(size_t) i];
+        orderPending = false;
+        // Removed modules stop at once (the duck hides it); added ones fade in normally.
+        auto off = [this] (int idx) { smooth[(size_t) idx].reset (0.0); };
+        if (! inActive (modEq)) { off (kWetEq); off (kWetLowCut); }
+        if (! inActive (modMatch)) off (kWetMatch);
+        if (! inActive (modStereo)) { off (kWetStereo); off (kWetMono); }
+        if (! inActive (modMulti)) off (kWetMb);
+        if (! inActive (modDynEq)) off (kWetDyn);
+        if (! inActive (modGlue)) { off (kWetComp); off (kWetAutoMakeup); }
+        if (! inActive (modSat)) off (kWetSat);
+        if (! inActive (modClip)) off (kWetClip);
+    }
+
+    // Order changes: fade out over 5 ms (raised cosine), switch, hold silence for 3 ms
+    // while the rearranged modules settle, then fade back in over 8 ms. About 16 ms in
+    // total, only when you edit the chain.
+    inline void advanceDuck() noexcept
+    {
+        duckPhase += duckState == 1 ? duckStep : (duckState == 3 ? duckStep * 5.0 / 3.0 : duckStep * 5.0 / 8.0);
+        if (duckPhase >= 1.0)
+        {
+            duckPhase = 0.0;
+            if (duckState == 1) { adoptOrder(); updateActivity (false); duckState = 3; }
+            else if (duckState == 3) duckState = 2;
+            else if (duckState == 2) duckState = orderPending ? 1 : 0;
+        }
+        const double ramp = 0.5 - 0.5 * std::cos (kPi * duckPhase);
+        duck = duckState == 1 ? 1.0 - ramp : (duckState == 3 ? 0.0 : (duckState == 2 ? ramp : 1.0));
+    }
+
     static inline double mix (double dry, double wet, double amt) noexcept { return dry + (wet - dry) * amt; }
 
     // 3-band split of one channel (index ch). The low band gets the high
@@ -359,16 +438,10 @@ private:
         b[0] = xoAp[(size_t) ch].process (b[0]);
     }
 
-    inline void processSample (double& l, double& r) noexcept
+    // ---- Reorderable modules ------------------------------------------------
+    // Each one is a self-contained stage; processSample runs them in the user's order.
+    inline void mod_eq (double& l, double& r) noexcept
     {
-        // Every module is crossfaded by its "wet" amount, so on/off switches are
-        // click-free. Modules that are fully off are skipped (see updateActivity).
-        const double inL = l, inR = r;
-
-        // Input
-        const double ig = v (kInGain);
-        l *= ig; r *= ig;
-
         // EQ: the low cut works on L/R; the four matched bands run as stereo, mid-only or side-only
         if (act.lowCut)
         {
@@ -406,7 +479,10 @@ private:
             l = mix (l, fl, w);
             r = mix (r, fr, w);
         }
+    }
 
+    inline void mod_match (double& l, double& r) noexcept
+    {
         // Match EQ: ten broad bells fitted to a reference track's tonal balance
         if (act.match)
         {
@@ -416,7 +492,10 @@ private:
             const double w = v (kWetMatch);
             l = mix (l, ml, w); r = mix (r, mr, w);
         }
+    }
 
+    inline void mod_stereo (double& l, double& r) noexcept
+    {
         // Stereo: mid/side width plus mono bass. The side channel gets an LR4
         // high-pass; mid gets the matching allpass so M and S stay phase-aligned.
         {
@@ -437,7 +516,10 @@ private:
                 l = m + s; r = m - s;
             }
         }
+    }
 
+    inline void mod_mb (double& l, double& r) noexcept
+    {
         // Three-band compressor (stereo-linked on L/R, or on mid or side alone).
         // In mid or side mode the untouched channel goes through the same allpass
         // pair as the band sum, so M and S stay phase-coherent.
@@ -478,7 +560,10 @@ private:
             const double amt = v (kWetMb);
             l = mix (l, ol, amt); r = mix (r, orr, amt);
         }
+    }
 
+    inline void mod_dyn (double& l, double& r) noexcept
+    {
         // Dynamic EQ: two constant-Q bells that cut only while their band is loud
         if (act.dyn)
         {
@@ -494,7 +579,10 @@ private:
             const double amt = v (kWetDyn);
             l = mix (l, dl, amt); r = mix (r, dr, amt);
         }
+    }
 
+    inline void mod_glue (double& l, double& r) noexcept
+    {
         // Glue compressor: stereo-linked, high-passed sidechain, parallel mix,
         // optional auto release and auto makeup
         if (act.glue)
@@ -510,7 +598,10 @@ private:
             const double gTot = mix (1.0, g, v (kWetComp) * v (kCompMix));
             l *= gTot; r *= gTot;
         }
+    }
 
+    inline void mod_sat (double& l, double& r) noexcept
+    {
         // Saturator: 4x oversampled. A matching delay keeps the dry path aligned,
         // so latency stays constant.
         {
@@ -528,11 +619,10 @@ private:
             }
             else { l = bl; r = br; }
         }
+    }
 
-        // Drive (into clipper and limiter)
-        const double lg = v (kLimGain);
-        l *= lg; r *= lg;
-
+    inline void mod_clip (double& l, double& r) noexcept
+    {
         // Soft clipper, 4x oversampled: shaves the sharpest peaks so the limiter
         // has less to do ("clip then limit"). It is louder for the same amount of
         // audible limiting, because a few samples of clipping are less audible than
@@ -542,7 +632,11 @@ private:
             const double bl = clipBypassDelay[0].process (l), br = clipBypassDelay[1].process (r);
             if (act.clip)
             {
-                const double t = v (kClipLevel);
+                // Drive is applied after the chain, just before the limiter, so the
+                // threshold is moved down by the drive amount. Clipping x at t/drive and
+                // then applying drive equals clipping x*drive at t, so the standard order
+                // sounds exactly as it did when the clipper came after the drive.
+                const double t = v (kClipLevel) / v (kLimGain);
                 const double k0 = t * (1.0 - 0.5 * v (kClipSoft));
                 const double span = std::max (t - k0, 1.0e-9);
                 double red = 1.0;
@@ -562,6 +656,52 @@ private:
             }
             else { l = bl; r = br; }
         }
+    }
+
+    inline void processSample (double& l, double& r) noexcept
+    {
+        // Every module is crossfaded by its "wet" amount, so on/off switches are
+        // click-free. Modules that are fully off are skipped (see updateActivity).
+        const double inL = l, inR = r;
+
+        // Input
+        const double ig = v (kInGain);
+        l *= ig; r *= ig;
+
+        // The modules, in the user's order
+        for (int i = 0; i < activeCount; ++i)
+        {
+            switch (activeOrder[(size_t) i])
+            {
+                case modEq:     mod_eq (l, r); break;
+                case modMatch:  mod_match (l, r); break;
+                case modStereo: mod_stereo (l, r); break;
+                case modMulti:  mod_mb (l, r); break;
+                case modDynEq:  mod_dyn (l, r); break;
+                case modGlue:   mod_glue (l, r); break;
+                case modSat:    mod_sat (l, r); break;
+                case modClip:   mod_clip (l, r); break;
+                default: break;
+            }
+        }
+        // Saturator and clipper latency compensation: when a module is removed
+        // from the chain its delay still applies, so total latency never changes.
+        for (int m : { (int) modSat, (int) modClip })
+            if (! inActive (m))
+            {
+                auto& d = (m == modSat) ? satBypassDelay : clipBypassDelay;
+                l = d[0].process (l); r = d[1].process (r);
+            }
+
+        // Order changes: the duck sits here, before the drive and limiter, so the
+        // silent stretch travels through the limiter's lookahead delay together
+        // with the switch point.
+        if (duckState != 0) { advanceDuck(); l *= duck; r *= duck; }
+
+        // Drive (into the limiter)
+        const double lg = v (kLimGain);
+        l *= lg; r *= lg;
+
 
         // Limiter
         limiter.process (l, r);
