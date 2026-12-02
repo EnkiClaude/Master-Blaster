@@ -3,7 +3,7 @@
 #include "Parameters.h"
 #include "Presets.h"
 
-class MasterBlasterProcessor : public juce::AudioProcessor
+class MasterBlasterProcessor : public juce::AudioProcessor, private juce::ValueTree::Listener
 {
 public:
     MasterBlasterProcessor();
@@ -41,6 +41,13 @@ public:
 
     juce::UndoManager undoManager { 30000, 30 };
     mbp::APVTS state;
+
+    // ---- Chain order ------------------------------------------------------
+    // Module ids are mb::ChainModule. The order lives in the plugin state (so it is
+    // saved with the session and is undoable) and is mirrored lock-free to the audio thread.
+    std::vector<int> getChainOrder() const;
+    void setChainOrder (const std::vector<int>& order);   // message thread; undoable
+    static std::vector<int> defaultChainOrder();
 
     // ---- Presets ---------------------------------------------------------
     void loadFactoryPreset (int index);
@@ -99,7 +106,15 @@ private:
     void applyValues (const std::map<juce::String, float>& values, bool resetOthers, bool keepMatch = false);
     std::map<juce::String, float> currentValues() const;
     juce::ValueTree snapshotsToTree() const;
+    juce::ValueTree currentSnapshot() const;
     void snapshotsFromTree (const juce::ValueTree&);
+
+    void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
+    void valueTreeRedirected (juce::ValueTree&) override { syncOrderFromState(); }
+    void syncOrderFromState();
+    static juce::String orderToString (const std::vector<int>&);
+    static std::vector<int> orderFromString (const juce::String&);
+    std::atomic<uint64_t> packedOrder { 0 }; // 4 bits per slot + count in the top byte
 
     int currentProgram = 0;
     std::array<juce::ValueTree, 4> snapshots;

@@ -29,6 +29,8 @@ Input → EQ → Match EQ → Stereo → Multiband → Dynamic EQ → Glue comp 
 | **Meters** | momentary, short-term and integrated LUFS, true-peak max, **loudness range (LRA)**, **peak-to-loudness ratio (PLR)**, **60 s loudness history**, **vectorscope**, GR per stage, correlation | ITU-R BS.1770-4 / EBU R128 / EBU Tech 3342 |
 | **Analyzer** | long-term output spectrum (+3 dB/oct tilt), EQ curve, **reference-track overlay** (loudness-aligned) | 8192-point FFT, 1/6-octave smoothing |
 
+**Reorderable chain:** the Chain bar lets you drag the eight modules (EQ, Match EQ, Stereo, Multiband, Dynamic EQ, Glue, Saturate, Clipper) into any order, remove them, or add them back. Input trim stays first and Drive → Limiter → output stays last, so the true-peak ceiling is always guaranteed. Order changes duck the output for about 15 ms (raised-cosine fade, switch, hold, fade back), applied before the limiter so the gap lines up with its lookahead. Latency stays constant. The order is saved with the session, user presets and A/B/C/D snapshots, and is undoable.
+
 Workflow tools:
 * **Presets:** 11 factory starting points (Streaming −14, Apple −16, Loud EDM, Hip-Hop, Rock, Gentle Acoustic, Podcast −16, Broadcast −23, De-harsh, Wide & Bright…), plus saving your own. Factory presets also appear as host programs.
 * **A/B/C/D snapshots:** switch between whole settings instantly. They're saved with your session.

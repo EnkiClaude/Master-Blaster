@@ -112,6 +112,15 @@ Master Blaster's clipper:
 
 The limiter after it still guarantees the true-peak ceiling. In the test suite (noise plus a kick, +12 dB drive), enabling the clipper at the ceiling with 50% softness drops the limiter's average gain reduction from 6.6 dB to 4.5 dB.
 
+## 6d. Reordering the chain
+
+Every module is a self-contained stage, and the engine runs them in the order the user sets. Four details:
+
+* **Drive:** the gain into the limiter now sits after the chain, and the Clipper's threshold is divided by the drive. Clipping x at t/drive and then applying drive is the same as clipping x·drive at t, so the standard order is bit-for-bit what it was.
+* **Latency:** the saturator and clipper keep their oversampler delay even when removed, so latency never changes.
+* **Click-free changes:** an order change fades the signal out over 5 ms (raised cosine), switches at silence, holds silence for 3 ms while the rearranged filters settle, then fades back in over 8 ms. This happens *before* the drive and limiter. Done after them, the limiter's lookahead delay would release the audio from around the switch only once the fade-in had started.
+* **Tests:** a random reorder/add/remove stress test on a steady tone keeps the largest sample-to-sample step within about 2.5x the tone's own, with no overs. Removed modules are bypassed bit-exactly.
+
 ## 7. Loudness targets
 
 | Destination | Typical integrated target | Peak |
