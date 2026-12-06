@@ -117,6 +117,45 @@ int main (int argc, char** argv)
         feed (50); // let the audio thread pick it up
     }
 
+    // Second copies, Listen, Live mode, loudness report
+    {
+        setValue ("lowMidDb_2", 4.0f);
+        proc.setChainOrder ({ mb::modEq, mb::modGlue, mb::modEq + mb::kNumModules, mb::modSat });
+        juce::MemoryBlock st;
+        proc.getStateInformation (st);
+        MasterBlasterProcessor p4;
+        p4.setStateInformation (st.getData(), (int) st.getSize());
+        check (p4.getChainOrder() == proc.getChainOrder()
+               && std::abs (p4.state.getRawParameterValue ("lowMidDb_2")->load() - 4.0f) < 1e-3f
+               && std::abs (p4.state.getRawParameterValue ("lowMidDb")->load()) < 1e-3f,
+               "second EQ copy: own settings and place in the chain survive save/restore");
+
+        proc.listenSlot.store (mb::modGlue);
+        feed (100);
+        bool finite = true;
+        for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < buf.getNumSamples(); ++i) finite &= std::isfinite (buf.getSample (ch, i));
+        check (finite, "Listen on Glue Comp: output valid");
+        proc.listenSlot.store (-1);
+
+        const int normalLatency = proc.getLatencySamples();
+        setValue ("liveMode", 1.0f);
+        feed (4);
+        const int liveLatency = proc.getLatencySamples();
+        check (liveLatency <= 24 && normalLatency > 100, ("Live mode lowers latency: " + juce::String (normalLatency) + " -> " + juce::String (liveLatency) + " samples").toRawUTF8());
+        setValue ("liveMode", 0.0f);
+        feed (4);
+
+        proc.requestLoudnessReset();
+        feed (300);
+        const auto report = proc.loudnessReport();
+        check (report.contains ("Integrated loudness:") && report.contains ("LUFS") && report.contains ("Loudness range (LRA)")
+               && report.contains ("EQ > Glue Comp > EQ 2 > Saturate > Drive > Limiter"),
+               "loudness report has the figures and the chain");
+        std::printf ("%s\n", report.toRawUTF8());
+        setValue ("lowMidDb_2", 0.0f);
+        proc.setChainOrder (MasterBlasterProcessor::defaultChainOrder());
+    }
+
     juce::MemoryBlock mb;
     proc.getStateInformation (mb);
     MasterBlasterProcessor proc2;
@@ -167,8 +206,9 @@ int main (int argc, char** argv)
         }
         wav.deleteFile();
     }
-    // For the screenshot: a rearranged chain with the clipper removed.
-    proc.setChainOrder ({ mb::modEq, mb::modMatch, mb::modDynEq, mb::modMulti, mb::modStereo, mb::modSat, mb::modGlue });
+    // For the screenshot: a rearranged chain with a second EQ, the clipper removed, and Listen on the Glue Comp.
+    proc.setChainOrder ({ mb::modEq, mb::modMatch, mb::modDynEq, mb::modMulti, mb::modStereo, mb::modSat, mb::modGlue, mb::modEq + mb::kNumModules });
+    proc.listenSlot.store (mb::modGlue);
     // Keep audio flowing while the editor runs so the analyzer and meters fill in.
     for (int i = 0; i < 60; ++i)
     {
@@ -180,6 +220,7 @@ int main (int argc, char** argv)
     out.deleteFile();
     juce::FileOutputStream os (out);
     juce::PNGImageFormat().writeImageToStream (img, os);
+    proc.listenSlot.store (-1);
     std::printf (failures ? "%d FAILURE(S)\n" : "PROCESSOR CHECKS PASSED\n", failures);
     return failures ? 1 : 0;
 }

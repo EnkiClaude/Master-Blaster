@@ -171,6 +171,7 @@ void GrStrip::paint (Graphics& g)
 //==============================================================================
 Panel::Panel (mbp::APVTS& s, const String& t, const String& powerParam, int cols) : state (s), title (t), columns (cols)
 {
+    powerId = powerParam;
     if (powerParam.isNotEmpty())
     {
         power = std::make_unique<ToggleButton> ("ON");
@@ -189,10 +190,42 @@ void Panel::updateDim()
     if (header) header->setAlpha (on ? 1.0f : 0.4f);
 }
 
-void Panel::addKnob (const String& id, const String& l) { items.push_back (std::make_unique<Knob> (state, id, l)); addAndMakeVisible (*items.back()); updateDim(); }
-void Panel::addToggle (const String& id, const String& l) { items.push_back (std::make_unique<Toggle> (state, id, l)); addAndMakeVisible (*items.back()); updateDim(); }
-void Panel::addChoice (const String& id, const String& l) { items.push_back (std::make_unique<Choice> (state, id, l)); addAndMakeVisible (*items.back()); updateDim(); }
-void Panel::addSpacer() { items.push_back (std::make_unique<Component>()); }
+void Panel::addKnob (const String& id, const String& l)   { specs.push_back ({ 0, id, l }); build(); }
+void Panel::addToggle (const String& id, const String& l) { specs.push_back ({ 1, id, l }); build(); }
+void Panel::addChoice (const String& id, const String& l) { specs.push_back ({ 2, id, l }); build(); }
+void Panel::addSpacer()                                   { specs.push_back ({ 3, {}, {} }); build(); }
+
+// (Re)creates the controls for the copy being shown.
+void Panel::build()
+{
+    for (auto& c : items) removeChildComponent (c.get());
+    items.clear();
+    for (const auto& sp : specs)
+    {
+        const auto id = mbp::paramIdForCopy (sp.id, shownCopy);
+        if (sp.kind == 0) items.push_back (std::make_unique<Knob> (state, id, sp.label));
+        else if (sp.kind == 1) items.push_back (std::make_unique<Toggle> (state, id, sp.label));
+        else if (sp.kind == 2) items.push_back (std::make_unique<Choice> (state, id, sp.label));
+        else items.push_back (std::make_unique<Component>());
+        addAndMakeVisible (*items.back());
+    }
+    resized();
+    updateDim();
+}
+
+void Panel::setCopy (int copy)
+{
+    if (copy == shownCopy) return;
+    shownCopy = copy;
+    if (power && powerId.isNotEmpty())
+    {
+        powerAtt.reset();
+        powerAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (state, mbp::paramIdForCopy (powerId, copy), *power);
+    }
+    build();
+    repaint();
+}
+
 void Panel::setHeaderComponent (std::unique_ptr<Component> c, int width)
 {
     header = std::move (c);
@@ -217,7 +250,7 @@ void Panel::paint (Graphics& g)
     const bool on = power == nullptr || power->getToggleState();
     g.setColour (on ? colours::text : colours::dim);
     g.setFont (FontOptions (13.0f, Font::bold));
-    g.drawText (title.toUpperCase(), Rectangle<int> (pad + 2, 0, getWidth(), titleH), Justification::centredLeft);
+    g.drawText (title.toUpperCase() + (shownCopy == 2 ? "  (2nd)" : ""), Rectangle<int> (pad + 2, 0, getWidth(), titleH), Justification::centredLeft);
 }
 
 void Panel::paintOverChildren (Graphics& g)
@@ -587,18 +620,23 @@ ChainStrip::ChainStrip (MasterBlasterProcessor& p) : proc (p)
 {
     addAndMakeVisible (addButton);
     addAndMakeVisible (resetButton);
-    addButton.setTooltip ("Put a removed module back into the chain (it goes at the end; drag it where you want).");
-    resetButton.setTooltip ("Restore the standard order with every module in the chain.");
+    addButton.setTooltip ("Add an effect to the chain, or a second copy of one that's already there (it goes at the end; drag it where you want).");
+    resetButton.setTooltip ("Restore the standard order: every effect once, no second copies.");
     addButton.onClick = [this] { showAddMenu(); };
     resetButton.onClick = [this]
     {
         proc.undoManager.beginNewTransaction();
         proc.setChainOrder (MasterBlasterProcessor::defaultChainOrder());
     };
-    setTooltip ("Processing order, left to right. Drag a block to move it; click x to remove it. "
-                "Input comes first; Drive, Limiter and output always come last so the ceiling is guaranteed.");
+    setTooltip ("Processing order, left to right. Drag a block to move it. Click a block to show it in its panel. "
+                "Headphones: hear only what that effect changes. x: remove it. Drive and Limiter always come last.");
     order = proc.getChainOrder();
     startTimerHz (10);
+}
+
+static String slotName (int slot)
+{
+    return String (mb::moduleName (mb::moduleOfSlot (slot))) + (mb::isSecondCopy (slot) ? " 2" : "");
 }
 
 void ChainStrip::timerCallback()
@@ -607,8 +645,12 @@ void ChainStrip::timerCallback()
     if (! dragging)
     {
         const auto o = proc.getChainOrder();
-        if (o != order) { order = o; layoutChips(); repaint(); }
-        addButton.setEnabled ((int) order.size() < mb::kNumModules);
+        if (o != order) { order = o; layoutChips(); }
+        int available = 0;
+        for (int slot = 0; slot < mb::kMaxSlots; ++slot)
+            if (mb::slotAllowed (slot) && std::find (order.begin(), order.end(), slot) == order.end()) ++available;
+        addButton.setEnabled (available > 0 && (int) order.size() < 15);
+        repaint();
     }
 }
 
@@ -620,8 +662,8 @@ void ChainStrip::resized()
     addButton.setBounds (r.removeFromRight (72));
     r.removeFromRight (10);
     r.removeFromLeft (58); // "CHAIN" label
-    startArea = r.removeFromLeft (62).toFloat();
-    endArea = r.removeFromRight (196).toFloat();
+    startArea = r.removeFromLeft (50).toFloat();
+    endArea = r.removeFromRight (128).toFloat();
     chipArea = r.toFloat();
     layoutChips();
 }
@@ -631,8 +673,8 @@ void ChainStrip::layoutChips()
     chips.clear();
     const int n = (int) order.size();
     if (n == 0) return;
-    const float arrow = 16.0f;
-    const float w = jmin (118.0f, (chipArea.getWidth() - arrow * (float) (n + 1)) / (float) n);
+    const float arrow = 14.0f;
+    const float w = jmin (124.0f, (chipArea.getWidth() - arrow * (float) (n + 1)) / (float) n);
     float x = chipArea.getX() + arrow;
     for (int i = 0; i < n; ++i)
     {
@@ -649,7 +691,12 @@ int ChainStrip::chipAt (Point<float> p) const
 
 bool ChainStrip::onCross (int chip, Point<float> p) const
 {
-    return chip >= 0 && p.x > chips[(size_t) chip].getRight() - 20.0f;
+    return chip >= 0 && p.x > chips[(size_t) chip].getRight() - 17.0f;
+}
+
+bool ChainStrip::onListen (int chip, Point<float> p) const
+{
+    return chip >= 0 && p.x > chips[(size_t) chip].getRight() - 35.0f && p.x <= chips[(size_t) chip].getRight() - 17.0f;
 }
 
 int ChainStrip::insertIndexFor (float x) const
@@ -664,7 +711,8 @@ void ChainStrip::mouseMove (const MouseEvent& e)
 {
     hoverChip = chipAt (e.position);
     hoverX = e.position.x;
-    setMouseCursor (hoverChip >= 0 && ! onCross (hoverChip, e.position) ? MouseCursor::DraggingHandCursor : MouseCursor::NormalCursor);
+    const bool onButton = hoverChip >= 0 && (onCross (hoverChip, e.position) || onListen (hoverChip, e.position));
+    setMouseCursor (hoverChip >= 0 && ! onButton ? MouseCursor::DraggingHandCursor : MouseCursor::NormalCursor);
     repaint();
 }
 
@@ -675,10 +723,18 @@ void ChainStrip::mouseDown (const MouseEvent& e)
     if (onCross (c, e.position))
     {
         auto o = order;
+        if (proc.listenSlot.load() == o[(size_t) c]) proc.listenSlot.store (-1);
         o.erase (o.begin() + c);
         proc.undoManager.beginNewTransaction();
         proc.setChainOrder (o);
         order = o; layoutChips(); repaint();
+        return;
+    }
+    if (onListen (c, e.position))
+    {
+        const int slot = order[(size_t) c];
+        proc.listenSlot.store (proc.listenSlot.load() == slot ? -1 : slot);
+        repaint();
         return;
     }
     dragChip = c;
@@ -709,6 +765,8 @@ void ChainStrip::mouseUp (const MouseEvent& e)
             order = o;
         }
     }
+    else if (dragChip >= 0 && onShowSlot)
+        onShowSlot (order[(size_t) dragChip]); // a plain click: show this copy in its panel
     dragChip = -1;
     dragging = false;
     layoutChips();
@@ -718,9 +776,13 @@ void ChainStrip::mouseUp (const MouseEvent& e)
 void ChainStrip::showAddMenu()
 {
     PopupMenu m;
+    auto has = [this] (int slot) { return std::find (order.begin(), order.end(), slot) != order.end(); };
     for (int mod = 0; mod < mb::kNumModules; ++mod)
-        if (std::find (order.begin(), order.end(), mod) == order.end())
-            m.addItem (mod + 1, mb::moduleName (mod));
+    {
+        if (! has (mod)) m.addItem (mod + 1, mb::moduleName (mod));
+        else if (mb::slotAllowed (mod + mb::kNumModules) && ! has (mod + mb::kNumModules))
+            m.addItem (mod + mb::kNumModules + 1, String (mb::moduleName (mod)) + " (second copy)");
+    }
     if (m.getNumItems() == 0) return;
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&addButton), [safe = SafePointer<ChainStrip> (this)] (int result)
     {
@@ -731,6 +793,7 @@ void ChainStrip::showAddMenu()
         safe->proc.setChainOrder (o);
         safe->order = o;
         safe->layoutChips();
+        if (safe->onShowSlot) safe->onShowSlot (result - 1);
         safe->repaint();
     });
 }
@@ -742,9 +805,13 @@ void ChainStrip::paint (Graphics& g)
     g.fillRoundedRectangle (r, 6.0f);
     g.setColour (colours::panelEdge);
     g.drawRoundedRectangle (r, 6.0f, 1.0f);
-    g.setColour (colours::text);
-    g.setFont (FontOptions (13.0f, Font::bold));
-    g.drawText ("CHAIN", getLocalBounds().reduced (10, 0).removeFromLeft (56), Justification::centredLeft);
+    {
+        // While soloing an effect the label turns into an orange "LISTEN" reminder.
+        const bool solo = proc.listenSlot.load() >= 0;
+        g.setColour (solo ? colours::accent2 : colours::text);
+        g.setFont (FontOptions (13.0f, Font::bold));
+        g.drawText (solo ? "LISTEN" : "CHAIN", getLocalBounds().reduced (10, 0).removeFromLeft (56), Justification::centredLeft);
+    }
 
     auto fixedChip = [&] (Rectangle<float> b, const String& t)
     {
@@ -763,28 +830,18 @@ void ChainStrip::paint (Graphics& g)
     };
     const float cy = chipArea.getCentreY();
     fixedChip (startArea, "Input");
-    {
-        // Drive -> Limiter -> Output (fixed)
-        auto e = endArea;
-        const float w = (e.getWidth() - 2 * 14.0f) / 3.0f;
-        const char* names[] { "Drive", "Limiter", "Output" };
-        for (int i = 0; i < 3; ++i)
-        {
-            if (i > 0) { arrowAt (e.getX() + 7.0f, cy); e.removeFromLeft (14.0f); }
-            fixedChip (e.removeFromLeft (w), names[i]);
-        }
-    }
+    fixedChip (endArea, "Drive > Limiter > Out");
     if (chips.empty())
     {
-        arrowAt (chipArea.getX() + 8.0f, cy);
+        arrowAt (chipArea.getX() + 7.0f, cy);
         g.setColour (colours::dim);
         g.setFont (FontOptions (12.0f));
-        g.drawText ("(all modules removed: use + Add)", chipArea.withTrimmedLeft (24.0f).toNearestInt(), Justification::centredLeft);
+        g.drawText ("(no effects: use + Add)", chipArea.withTrimmedLeft (24.0f).toNearestInt(), Justification::centredLeft);
     }
     for (size_t i = 0; i < chips.size(); ++i)
     {
-        arrowAt (chips[i].getX() - 8.0f, cy);
-        if (i + 1 == chips.size()) arrowAt (chips[i].getRight() + 8.0f, cy);
+        arrowAt (chips[i].getX() - 7.0f, cy);
+        if (i + 1 == chips.size()) arrowAt (chips[i].getRight() + 7.0f, cy);
     }
 
     // Insertion marker while dragging
@@ -794,39 +851,57 @@ void ChainStrip::paint (Graphics& g)
         float mx;
         std::vector<Rectangle<float>> others;
         for (size_t i = 0; i < chips.size(); ++i) if ((int) i != dragChip) others.push_back (chips[i]);
-        if (others.empty()) mx = chipArea.getX() + 8.0f;
-        else if (idx >= (int) others.size()) mx = others.back().getRight() + 8.0f;
-        else mx = others[(size_t) idx].getX() - 8.0f;
+        if (others.empty()) mx = chipArea.getX() + 7.0f;
+        else if (idx >= (int) others.size()) mx = others.back().getRight() + 7.0f;
+        else mx = others[(size_t) idx].getX() - 7.0f;
         g.setColour (colours::accent2);
         g.fillRect (mx - 1.5f, chipArea.getY() - 2.0f, 3.0f, chipArea.getHeight() + 4.0f);
     }
 
-    auto& s = proc.state;
-    auto moduleOn = [&s] (int m)
+    auto& st = proc.state;
+    auto slotOn = [&st] (int slot)
     {
         const char* ids[] { "eqOn", "matchOn", "stereoOn", "mbOn", "dynOn", "compOn", "satOn", "clipOn" };
-        return s.getRawParameterValue (ids[m])->load() > 0.5f;
+        const auto id = mbp::paramIdForCopy (ids[mb::moduleOfSlot (slot)], mb::isSecondCopy (slot) ? 2 : 1);
+        return st.getRawParameterValue (id)->load() > 0.5f;
     };
+    const int listening = proc.listenSlot.load();
     for (size_t i = 0; i < chips.size(); ++i)
     {
         auto b = chips[i];
+        const int slot = order[i];
         if (dragging && (int) i == dragChip) b.setX (dragX - b.getWidth() * 0.5f);
-        const bool on = moduleOn (order[i]);
-        g.setColour (on ? colours::accent.withAlpha (0.16f) : colours::bg);
+        const bool on = slotOn (slot);
+        const bool shown = isShown == nullptr || isShown (slot);
+        g.setColour (on ? colours::accent.withAlpha (shown ? 0.22f : 0.10f) : colours::bg);
         g.fillRoundedRectangle (b, 4.0f);
         g.setColour (dragging && (int) i == dragChip ? colours::accent2 : (on ? colours::accent : colours::panelEdge));
-        g.drawRoundedRectangle (b.reduced (0.5f), 4.0f, 1.2f);
+        g.drawRoundedRectangle (b.reduced (0.5f), 4.0f, shown ? 1.6f : 1.0f);
         g.setColour (on ? colours::text : colours::dim);
         g.setFont (FontOptions (12.0f));
-        g.drawFittedText (String (mb::moduleName (order[i])) + (on ? "" : " (off)"), b.toNearestInt().withTrimmedRight (18).reduced (6, 0),
-                          Justification::centredLeft, 1);
+        // Switched-off effects are shown dimmed (no outline colour, grey text).
+        g.drawFittedText (slotName (slot), b.toNearestInt().withTrimmedRight (36).reduced (6, 0), Justification::centredLeft, 1);
+
+        // Listen (headphones): lit while soloing this effect's changes
+        {
+            const bool active = listening == slot;
+            const bool hot = (int) i == hoverChip && onListen ((int) i, { hoverX, b.getCentreY() });
+            g.setColour (active ? colours::accent2 : (hot ? colours::text : colours::dim));
+            const float hx = b.getRight() - 26.0f, hy = b.getCentreY();
+            Path band;
+            band.addCentredArc (hx, hy + 1.0f, 5.0f, 5.0f, 0.0f, -MathConstants<float>::halfPi, MathConstants<float>::halfPi, true);
+            g.strokePath (band, PathStrokeType (1.4f));
+            g.fillRoundedRectangle (hx - 6.5f, hy, 3.0f, 5.0f, 1.0f);
+            g.fillRoundedRectangle (hx + 3.5f, hy, 3.0f, 5.0f, 1.0f);
+        }
         // remove "x"
-        const bool hot = (int) i == hoverChip && hoverX > b.getRight() - 20.0f;
+        const bool hot = (int) i == hoverChip && hoverX > b.getRight() - 17.0f;
         g.setColour (hot ? colours::warn : colours::dim);
-        const auto cx = b.getRight() - 10.0f, cyy = b.getCentreY();
+        const auto cx = b.getRight() - 9.0f, cyy = b.getCentreY();
         g.drawLine (cx - 3.5f, cyy - 3.5f, cx + 3.5f, cyy + 3.5f, 1.5f);
         g.drawLine (cx - 3.5f, cyy + 3.5f, cx + 3.5f, cyy - 3.5f, 1.5f);
     }
+
 }
 
 //==============================================================================
@@ -835,6 +910,10 @@ MeterPanel::MeterPanel (MasterBlasterProcessor& p) : proc (p), target (p.state, 
     addAndMakeVisible (target);
     addAndMakeVisible (matchButton);
     addAndMakeVisible (resetButton);
+    addAndMakeVisible (reportButton);
+    reportButton.setTooltip ("Save a loudness report (text file): integrated loudness, true peak, LRA, PLR, maximums, target and chain. "
+                             "Press Reset, play the whole song, then save.");
+    reportButton.onClick = [this] { saveReport(); };
     matchButton.setTooltip ("Play a representative (loud) section. Auto Match measures the integrated loudness, adjusts the limiter drive, "
                             "and repeats until the output sits on the target. Click again to cancel.");
     resetButton.setTooltip ("Reset the integrated loudness and true-peak max.");
@@ -887,6 +966,22 @@ void MeterPanel::stepAutoMatch()
     matchListenStart = Time::getMillisecondCounterHiRes();
     status = "Drive " + String (current, 1) + " -> " + String (next, 1) + " dB, re-measuring...";
     if (next == range.end && err > 0.0f) { matching = false; matchButton.setToggleState (false, dontSendNotification); status = "Drive at maximum (24 dB)"; }
+}
+
+void MeterPanel::saveReport()
+{
+    const auto text = proc.loudnessReport();
+    auto defaultFile = File::getSpecialLocation (File::userDocumentsDirectory)
+                           .getChildFile ("Master Blaster loudness report " + Time::getCurrentTime().formatted ("%Y-%m-%d %H%M") + ".txt");
+    reportChooser = std::make_unique<FileChooser> ("Save loudness report", defaultFile, "*.txt");
+    reportChooser->launchAsync (FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting,
+                                [this, text] (const FileChooser& fc)
+                                {
+                                    auto file = fc.getResult();
+                                    if (file == File()) return;
+                                    if (! file.hasFileExtension ("txt")) file = file.withFileExtension ("txt");
+                                    status = file.replaceWithText (text) ? "Report saved: " + file.getFileName() : "Couldn't save the report";
+                                });
 }
 
 void MeterPanel::timerCallback()
@@ -1115,10 +1210,13 @@ void MeterPanel::resized()
     auto row = area.removeFromTop (100);
     target.setBounds (row.removeFromLeft (Panel::cellW).withHeight (Panel::cellH));
     row.removeFromLeft (10);
-    auto buttons = row.withSizeKeepingCentre (row.getWidth(), 64);
-    matchButton.setBounds (buttons.removeFromTop (28));
-    buttons.removeFromTop (8);
-    resetButton.setBounds (buttons.removeFromTop (28));
+    auto buttons = row.withSizeKeepingCentre (row.getWidth(), 90);
+    matchButton.setBounds (buttons.removeFromTop (26));
+    buttons.removeFromTop (6);
+    auto two = buttons.removeFromTop (26);
+    resetButton.setBounds (two.removeFromLeft (two.getWidth() / 2 - 3));
+    two.removeFromLeft (6);
+    reportButton.setBounds (two);
 }
 } // namespace mbgui
 
@@ -1223,12 +1321,24 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     lim.addToggle ("autoRelease", "Auto Rel");
     lim.addToggle ("truePeak", "True Peak");
     lim.addChoice ("dither", "Dither");
+    lim.addToggle ("liveMode", "Live");
     clip.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                  { "", [&m] { return m.clip.load(); } } }),
                              70);
     lim.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                 { "GR", [&m] { return m.limGr.load(); } } }),
                             120);
+
+    // Clicking a block in the Chain bar shows that copy of the effect in its panel.
+    chainStrip.onShowSlot = [this] (int slot)
+    {
+        if (auto* pnl = panelForModule (mb::moduleOfSlot (slot))) pnl->setCopy (mb::isSecondCopy (slot) ? 2 : 1);
+    };
+    chainStrip.isShown = [this] (int slot)
+    {
+        auto* pnl = panelForModule (mb::moduleOfSlot (slot));
+        return pnl == nullptr || pnl->getCopy() == (mb::isSecondCopy (slot) ? 2 : 1);
+    };
 
     // Header bar
     presetBox.setTextWhenNothingSelected ("Presets");
@@ -1298,15 +1408,21 @@ void MasterBlasterEditor::mouseDown (const MouseEvent& e)
 void MasterBlasterEditor::timerCallback()
 {
     {
+        // Each panel shows copy 1 or 2 of its effect. If the copy shown has been removed
+        // but the other is in the chain, switch to that one; if neither is, show the overlay.
         const auto order = proc.getChainOrder();
-        auto inChain = [&order] (int m) { return std::find (order.begin(), order.end(), m) != order.end(); };
-        eq.setRemoved (! inChain (mb::modEq));
-        stereo.setRemoved (! inChain (mb::modStereo));
-        mb.setRemoved (! inChain (mb::modMulti));
-        dyn.setRemoved (! inChain (mb::modDynEq));
-        glue.setRemoved (! inChain (mb::modGlue));
-        sat.setRemoved (! inChain (mb::modSat));
-        clip.setRemoved (! inChain (mb::modClip));
+        auto inChain = [&order] (int slot) { return std::find (order.begin(), order.end(), slot) != order.end(); };
+        for (int m = 0; m < mb::kNumModules; ++m)
+            if (auto* pnl = panelForModule (m))
+            {
+                const bool c1 = inChain (m), c2 = inChain (m + mb::kNumModules);
+                if (pnl->getCopy() == 2 && ! c2 && c1) pnl->setCopy (1);
+                if (pnl->getCopy() == 1 && ! c1 && c2) pnl->setCopy (2);
+                pnl->setRemoved (! c1 && ! c2);
+            }
+        // A Listen on an effect that has been removed would only play silence: turn it off.
+        const int ls = proc.listenSlot.load();
+        if (ls >= 0 && ! inChain (ls)) proc.listenSlot.store (-1);
     }
     undoButton.setEnabled (proc.undoManager.canUndo());
     redoButton.setEnabled (proc.undoManager.canRedo());
@@ -1323,6 +1439,21 @@ void MasterBlasterEditor::timerCallback()
     sideButton.setToggleState (proc.monitor.load() == MasterBlasterProcessor::monitorSide, dontSendNotification);
     if (presetBox.getText() != proc.currentPresetName && ! presetBox.isPopupActive())
         presetBox.setText (proc.currentPresetName, dontSendNotification);
+}
+
+mbgui::Panel* MasterBlasterEditor::panelForModule (int m)
+{
+    switch (m)
+    {
+        case mb::modEq: return &eq;
+        case mb::modStereo: return &stereo;
+        case mb::modMulti: return &mb;
+        case mb::modDynEq: return &dyn;
+        case mb::modGlue: return &glue;
+        case mb::modSat: return &sat;
+        case mb::modClip: return &clip;
+        default: return nullptr; // Match EQ lives in the analyzer
+    }
 }
 
 void MasterBlasterEditor::setCompare (int mode) { proc.compare.store (mode); timerCallback(); }

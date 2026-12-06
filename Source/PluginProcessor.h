@@ -64,6 +64,12 @@ public:
     int getActiveSnapshot() const { return activeSnapshot; }
     bool snapshotUsed (int slot) const { return snapshots[(size_t) slot].isValid(); }
 
+    // ---- Listen: hear only what one effect (chain slot) changes; -1 = off ----
+    std::atomic<int> listenSlot { -1 };
+
+    // ---- Loudness report ----------------------------------------------------
+    juce::String loudnessReport() const;
+
     // ---- Compare (monitoring only; not saved, not automatable) ----------
     enum Compare { compareOff = 0, compareBypass, compareDelta };
     std::atomic<int> compare { compareOff };
@@ -92,7 +98,7 @@ public:
         std::atomic<float> inPeak { -150.0f }, outPeak { -150.0f }, truePeakMax { -150.0f };
         std::atomic<float> compGr { 0.0f }, limGr { 0.0f }, bandGr[3] { { 0.0f }, { 0.0f }, { 0.0f } };
         std::atomic<float> dynGr[2] { { 0.0f }, { 0.0f } }, autoMakeup { 0.0f }, matchGain { 0.0f };
-        std::atomic<float> clip { 0.0f }, loudnessRange { 0.0f };
+        std::atomic<float> clip { 0.0f }, loudnessRange { 0.0f }, momentaryMax { -150.0f }, shortTermMax { -150.0f }, measuredSeconds { 0.0f };
         std::atomic<float> momentary { -150.0f }, shortTerm { -150.0f }, integrated { -150.0f }, correlation { 1.0f };
     } meters;
 
@@ -114,7 +120,8 @@ private:
     void syncOrderFromState();
     static juce::String orderToString (const std::vector<int>&);
     static std::vector<int> orderFromString (const juce::String&);
-    std::atomic<uint64_t> packedOrder { 0 }; // 4 bits per slot + count in the top byte
+    std::atomic<uint64_t> packedOrder { 0 }; // 4 bits per slot (up to 15 slots) + count in the top 4 bits
+    void unpackOrder (mb::ChainParams&) const noexcept;
 
     int currentProgram = 0;
     std::array<juce::ValueTree, 4> snapshots;
@@ -127,7 +134,8 @@ private:
     std::atomic<uint32_t> scopeWrite { 0 };
     long long lastLoudnessBlock = 0;
 
-    mbp::ParamReader reader;
+    mbp::ParamReader reader, reader2;
+    mb::ChainParams params2;
     mb::MasterChain chain;
     mb::ChainParams params;
     juce::AudioBuffer<double> scratch;

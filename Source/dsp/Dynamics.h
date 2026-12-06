@@ -187,7 +187,11 @@ public:
         reset();
     }
 
-    int getLatency() const noexcept { return TruePeakDetector::kDelay + lookLen - 1; }
+    int getLatency() const noexcept { return (live ? 0 : TruePeakDetector::kDelay) + lookLen - 1; }
+
+    // Live mode: detect sample peaks on the current sample (no inter-sample
+    // detector delay), for the lowest possible latency. Call setLookahead() after.
+    void setLive (bool shouldBeLive) noexcept { live = shouldBeLive; }
 
     void setParams (double ceilingDb, double releaseMs, bool autoRelease, bool truePeak) noexcept
     {
@@ -211,9 +215,9 @@ public:
     inline void process (double& l, double& r) noexcept
     {
         // Peak detection (the true-peak estimate lags the input by kDelay samples).
-        const double pl = tp[0].process (l), pr = tp[1].process (r);
         double peak;
-        if (tpOn) peak = std::max (pl, pr) * 1.007; // +0.06 dB covers the detector's residual error (< 0.05 dB to 0.45 fs)
+        if (live) peak = std::max (std::abs (l), std::abs (r));
+        else if (tpOn) peak = std::max (tp[0].process (l), tp[1].process (r)) * 1.007; // +0.06 dB covers the detector's residual error (< 0.05 dB to 0.45 fs)
         else
         {
             // Sample-peak mode: use the same alignment as the true-peak path.
@@ -265,7 +269,7 @@ private:
     } tpDelay[2];
     TruePeakDetector tp[2];
     double ceiling = 1.0, relCoefBase = 100.0;
-    bool autoRel = true, tpOn = true;
+    bool autoRel = true, tpOn = true, live = false;
     double env = 1.0, slowGr = 0.0, slowCoef = 0.999, grDb = 0.0;
 };
 } // namespace mb

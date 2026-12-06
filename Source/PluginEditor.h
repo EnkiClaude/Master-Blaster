@@ -86,6 +86,9 @@ public:
     void addSpacer();
     void setHeaderComponent (std::unique_ptr<juce::Component> c, int width);
     void setRemoved (bool r) { if (r != removed) { removed = r; setAlpha (r ? 0.55f : 1.0f); repaint(); } }
+    // Show the effect's first or second copy (rebuilds the controls with that copy's parameters).
+    void setCopy (int copy);
+    int getCopy() const { return shownCopy; }
     void paintOverChildren (juce::Graphics&) override;
     int preferredWidth() const { return columns * cellW + 2 * pad; }
     int preferredHeight() const;
@@ -94,6 +97,11 @@ public:
 
 private:
     void updateDim();
+    void build();
+    struct Spec { int kind; juce::String id, label; }; // kind: 0 knob, 1 toggle, 2 choice, 3 spacer
+    std::vector<Spec> specs;
+    juce::String powerId;
+    int shownCopy = 1;
     mbp::APVTS& state;
     juce::String title;
     int columns;
@@ -166,6 +174,11 @@ private:
     void layoutChips();
     int chipAt (juce::Point<float> p) const;
     bool onCross (int chip, juce::Point<float> p) const;
+    bool onListen (int chip, juce::Point<float> p) const;
+public:
+    std::function<void (int slot)> onShowSlot;          // a block was clicked: show that copy in its panel
+    std::function<bool (int slot)> isShown;             // is this copy the one its panel shows?
+private:
     int insertIndexFor (float x) const;
     void showAddMenu();
 
@@ -193,7 +206,9 @@ private:
 
     MasterBlasterProcessor& proc;
     Knob target;
-    juce::TextButton matchButton { "Auto Match" }, resetButton { "Reset" };
+    juce::TextButton matchButton { "Auto Match" }, resetButton { "Reset" }, reportButton { "Save report" };
+    std::unique_ptr<juce::FileChooser> reportChooser;
+    void saveReport();
     struct Disp { float in = -150, out = -150, tp = -150, comp = 0, lim = 0, clip = 0, makeup = 0, match = 0, m = -150, s = -150, i = -150, lra = 0, corr = 1; } d;
     std::array<float, MasterBlasterProcessor::historySize> histS {}, histM {};
     juce::Rectangle<int> historyArea;
@@ -227,6 +242,7 @@ private:
     void savePreset();
     void setCompare (int mode);
     void setMonitor (int mode);
+    mbgui::Panel* panelForModule (int m);
 
     MasterBlasterProcessor& proc;
     mbgui::LookAndFeel lnf;

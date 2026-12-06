@@ -29,6 +29,8 @@ Input → EQ → Match EQ → Stereo → Multiband → Dynamic EQ → Glue comp 
 | **Meters** | momentary, short-term and integrated LUFS, true-peak max, **loudness range (LRA)**, **peak-to-loudness ratio (PLR)**, **60 s loudness history**, **vectorscope**, GR per stage, correlation | ITU-R BS.1770-4 / EBU R128 / EBU Tech 3342 |
 | **Analyzer** | long-term output spectrum (+3 dB/oct tilt), EQ curve, **reference-track overlay** (loudness-aligned) | 8192-point FFT, 1/6-octave smoothing |
 
+**Second copies, Listen, Live mode, loudness report (v1.5):** every effect except Match EQ can be added a second time with its own settings (chain slots 8–15, parameter ids suffixed `_2`). The headphones on a block solo what that effect changes (its output minus its latency-aligned input). **Live** mode gives about 0.5 ms latency: sample-peak limiter, no oversampling. **Save report** writes BS.1770/R128 figures (integrated, momentary/short-term maximums, LRA, true peak, PLR), the target and the chain to a text file.
+
 **Reorderable chain:** the Chain bar lets you drag the eight modules (EQ, Match EQ, Stereo, Multiband, Dynamic EQ, Glue, Saturate, Clipper) into any order, remove them, or add them back. Input trim stays first and Drive → Limiter → output stays last, so the true-peak ceiling is always guaranteed. Order changes duck the output for about 15 ms (raised-cosine fade, switch, hold, fade back), applied before the limiter so the gap lines up with its lookahead. Latency stays constant. The order is saved with the session, user presets and A/B/C/D snapshots, and is undoable.
 
 Workflow tools:
