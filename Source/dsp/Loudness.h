@@ -67,6 +67,8 @@ public:
         integrated = -150.0;
         lra = 0.0;
         totalBlocks = 0;
+        momentaryMax = shortTermMax = -150.0;
+        blocksSinceReset = 0;
     }
 
     inline void process (double l, double r) noexcept
@@ -81,6 +83,9 @@ public:
     double getShortTerm() const noexcept { return shortTerm; }
     double getIntegrated() const noexcept { return integrated; }
     double getLoudnessRange() const noexcept { return lra; }
+    double getMomentaryMax() const noexcept { return momentaryMax; }
+    double getShortTermMax() const noexcept { return shortTermMax; }
+    double getMeasuredSeconds() const noexcept { return 0.1 * (double) blocksSinceReset; }
     long long getSubBlockCount() const noexcept { return subBlocksTotal; }
 
     static double energyToLufs (double e) { return e > 0.0 ? -0.691 + 10.0 * std::log10 (e) : -150.0; }
@@ -113,6 +118,9 @@ private:
         }
         else if (subCount >= 4) shortTerm = energyToLufs (meanOf (subCount));
         ++subBlocksTotal;
+        ++blocksSinceReset;
+        if (subCount >= 4) momentaryMax = std::max (momentaryMax, momentary);
+        if (subCount >= 30) shortTermMax = std::max (shortTermMax, shortTerm);
     }
 
     // 400 ms gating blocks with 75 % overlap; the absolute gate is -70 LUFS and the relative gate -10 LU.
@@ -169,7 +177,8 @@ private:
     std::array<long long, kBins> stHist {};
     std::array<double, kBins> stHistE {};
     double lra = 0.0;
-    long long subBlocksTotal = 0;
+    long long subBlocksTotal = 0, blocksSinceReset = 0;
+    double momentaryMax = -150.0, shortTermMax = -150.0;
     std::array<double, 30> sub {};
     int subPos = 0, subCount = 0, hop = 4800, accN = 0;
     double acc = 0.0;

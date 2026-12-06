@@ -7,7 +7,11 @@
 //  -> 3-band compressor (stereo / mid / side) -> 2-band dynamic EQ -> glue compressor
 //  -> saturator (4x oversampled) -> drive -> soft clipper (4x oversampled) -> true-peak limiter
 //  -> compare (level-matched bypass / delta) -> monitor (mono / side) -> dither
-//  -> dither
+//
+// The eight effects (EQ ... Clipper) run in a user-defined order, and each one
+// can be used twice: chain slots 0-7 are the first copies, 8-15 the second
+// copies. The second copies live in a secondary MasterChain that only supplies
+// modules. Match EQ is single-copy, since its Learn controls belong to the analyzer.
 //
 // Everything runs in double precision.
 #include "Common.h"
@@ -17,6 +21,7 @@
 #include "Loudness.h"
 #include "MatchEq.h"
 #include <array>
+#include <memory>
 
 namespace mb
 {
@@ -24,6 +29,11 @@ namespace mb
 // meters, compare/monitor and dither always come last (the limiter must be
 // the final stage to guarantee the true-peak ceiling).
 enum ChainModule { modEq = 0, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip, kNumModules };
+constexpr int kMaxSlots = 2 * kNumModules;            // slot id = module + kNumModules * copy
+inline int moduleOfSlot (int slot) noexcept { return slot % kNumModules; }
+inline bool isSecondCopy (int slot) noexcept { return slot >= kNumModules; }
+inline bool slotAllowed (int slot) noexcept { return slot >= 0 && slot < kMaxSlots && slot != modMatch + kNumModules; }
+
 inline const char* moduleName (int m)
 {
     static const char* names[] { "EQ", "Match EQ", "Stereo", "Multiband", "Dynamic EQ", "Glue Comp", "Saturate", "Clipper" };
@@ -34,8 +44,10 @@ struct ChainParams
 {
     // Processing order: the first orderCount entries of `order` are the modules in
     // the chain, in order. A module that isn't listed is removed (it doesn't process).
-    std::array<int, kNumModules> order { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
+    std::array<int, kMaxSlots> order { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
     int orderCount = kNumModules;
+    int listen = -1;          // slot to solo ("hear only what this effect changes"), or -1
+    bool liveMode = false;    // lowest latency: sample-peak limiter at 0.5 ms, no oversampling
 
     double inputGainDb = 0.0;
 
@@ -96,6 +108,7 @@ struct ChainMeters
     std::array<double, 2> dynGrDb {};
     double autoMakeupDb = 0.0, matchGainDb = 0.0;
     double momentary = -150.0, shortTerm = -150.0, integrated = -150.0, loudnessRange = 0.0;
+    double momentaryMax = -150.0, shortTermMax = -150.0, measuredSeconds = 0.0;
     double correlation = 1.0;
     long long loudnessBlocks = 0; // 100 ms sub-blocks measured so far (for the history graph)
 };
@@ -106,23 +119,32 @@ public:
     static constexpr double kMaxLookaheadMs = 10.0;
     static constexpr int kChunk = 32; // coefficient update granularity
 
-    MasterChain() { satLatency = measureOversamplerDelay(); }
+    explicit MasterChain (bool secondaryChain = false) : secondary (secondaryChain)
+    {
+        satLatency = measureOversamplerDelay();
+        if (! secondary) second = std::make_unique<MasterChain> (true);
+    }
 
     void prepare (double sr)
     {
         fs = sr;
+        if (second) second->prepare (sr);
         for (auto& s : smooth) s.prepare (sr / kChunk, 20.0);
         for (auto& set : bandComp) for (auto& c : set) c.prepare (sr);
         for (auto& c : dynComp) c.prepare (sr);
         glue.prepare (sr);
         limiter.prepare (sr, kMaxLookaheadMs);
-        limiter.setLookahead (params.lookaheadMs);
-        currentLookahead = params.lookaheadMs;
+        currentLive = params.liveMode;
+        currentLookahead = currentLive ? kLiveLookaheadMs : params.lookaheadMs;
+        limiter.setLive (currentLive);
+        limiter.setLookahead (currentLookahead);
         loud.prepare (sr);
-        for (auto& d : satBypassDelay) { d.prepare (satLatency + 1); d.setDelay (satLatency); }
-        for (auto& d : clipBypassDelay) { d.prepare (satLatency + 1); d.setDelay (satLatency); }
+        for (auto& d : satBypassDelay) d.prepare (satLatency + 1);
+        for (auto& d : clipBypassDelay) d.prepare (satLatency + 1);
+        for (auto& d : listenDelay) d.prepare (satLatency + 1);
+        applyOsLatency();
         for (auto& d : dc) d.setup (2.0, sr);
-        const int maxLatency = 2 * satLatency + TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr) + 4;
+        const int maxLatency = 4 * satLatency + TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr) + 4;
         for (auto& d : dryDelay) { d.prepare (maxLatency); d.setDelay (getLatencySamples()); }
         setupKWeighting (sr);
         autoMakeupCoef = msToCoef (2500.0, sr);
@@ -136,6 +158,9 @@ public:
 
     void reset()
     {
+        if (second) second->reset();
+        for (auto& d : listenDelay) d.reset();
+        listenL = listenR = 0.0;
         for (auto& ch : lowCut) for (auto& f : ch) f.reset();
         for (auto& ch : eq) for (auto& f : ch) f.reset();
         for (auto& ch : matchEq) for (auto& f : ch) f.reset();
@@ -167,28 +192,56 @@ public:
         duck = 1.0; duckState = 0; duckPhase = 0.0;
     }
 
-    void setParams (const ChainParams& p) noexcept
+    // p: everything for the main chain (and the first copy of each effect).
+    // copy2: settings of the second copies (only their effect fields are used).
+    void setParams (const ChainParams& p, const ChainParams* copy2 = nullptr) noexcept
     {
         params = p;
-        params.orderCount = std::clamp (params.orderCount, 0, (int) kNumModules);
+        params.orderCount = std::clamp (params.orderCount, 0, (int) kMaxSlots);
+        if (second)
+        {
+            ChainParams q = copy2 != nullptr ? *copy2 : ChainParams();
+            q.orderCount = 0;
+            for (int i = 0; i < params.orderCount; ++i)
+                if (isSecondCopy (params.order[(size_t) i]) && slotAllowed (params.order[(size_t) i]))
+                    q.order[(size_t) q.orderCount++] = moduleOfSlot (params.order[(size_t) i]);
+            // Shared, chain-wide settings the second copies need (the clipper's threshold follows the drive and ceiling).
+            q.limGainDb = p.limGainDb; q.limCeilingDb = p.limCeilingDb; q.limOn = p.limOn;
+            q.liveMode = p.liveMode; q.listen = -1; q.compare = 0; q.monitor = 0;
+            second->params = q; // its order is adopted together with ours (see adoptOrder)
+        }
         if (! sameOrder()) orderPending = true;
     }
     const ChainParams& getParams() const noexcept { return params; }
 
     // Saturator and clipper each add the oversampler's (small) delay, then the limiter's lookahead.
-    int getLatencySamples() const noexcept { return 2 * satLatency + limiter.getLatency(); }
+    // The oversampled stages (saturator and clipper, two copies each) always keep their
+    // delay, so the total never depends on which effects are in the chain.
+    int getLatencySamples() const noexcept
+    {
+        return 2 * osLatency() + (second ? 2 * second->osLatency() : 0) + limiter.getLatency();
+    }
 
     // Returns true when the latency changed (new lookahead), so the host must be told.
+    // Also applies Live mode (shortest lookahead, sample-peak limiting, no oversampling).
     bool applyLookaheadIfChanged()
     {
-        if (params.lookaheadMs == currentLookahead) return false;
-        currentLookahead = params.lookaheadMs;
+        const double look = params.liveMode ? kLiveLookaheadMs : params.lookaheadMs;
+        if (look == currentLookahead && params.liveMode == currentLive) return false;
+        currentLookahead = look;
+        currentLive = params.liveMode;
+        limiter.setLive (currentLive);
         limiter.setLookahead (currentLookahead);
+        applyOsLatency();
+        if (second) { second->currentLive = currentLive; second->applyOsLatency(); }
         for (auto& d : dryDelay) { d.setDelay (getLatencySamples()); d.reset(); }
         return true;
     }
 
+    static constexpr double kLiveLookaheadMs = 0.5;
+
     void resetLoudness() { loud.resetIntegrated(); meters.truePeakMaxDb = -150.0; }
+    int getOversamplerLatency() const noexcept { return satLatency; }
 
     const ChainMeters& getMeters() const noexcept { return meters; }
 
@@ -204,6 +257,7 @@ public:
             const int len = std::min (kChunk, n - start);
             if (orderPending && duckState == 0) duckState = 1;
             updateCoefficients (false);
+            if (second) second->updateCoefficients (false);
             for (int i = start; i < start + len; ++i)
             {
                 double l = L[i], r = R[i];
@@ -215,25 +269,55 @@ public:
         }
         meters.inPeakDb = gainToDb (inPeak);
         meters.outPeakDb = gainToDb (outPeak);
-        meters.compGrDb = glue.getReductionDb() * v (kWetComp);
         meters.limGrDb = limiter.getReductionDb();
-        meters.clipDb = act.clip ? gainToDb (clipRedMax, -100.0) * v (kWetClip) : 0.0;
-        clipRedMax = 1.0;
-        for (size_t b = 0; b < 3; ++b)
-            meters.bandGrDb[b] = v (kWetMb) * (v (kMbSt) * bandComp[0][b].getReductionDb() + v (kMbMid) * bandComp[1][b].getReductionDb()
-                                              + v (kMbSide) * bandComp[2][b].getReductionDb());
-        for (size_t b = 0; b < 2; ++b) meters.dynGrDb[b] = std::min (dynComp[b].getReductionDb(), -params.dynRangeDb[b]) * v (kWetDyn);
-        meters.autoMakeupDb = params.compAutoMakeup ? autoMakeupDb : 0.0;
+        moduleMeters (meters);
+        if (second)
+        {
+            // Gain-reduction meters show whichever copy of an effect is working harder.
+            ChainMeters m2;
+            second->moduleMeters (m2);
+            meters.compGrDb = std::max (meters.compGrDb, m2.compGrDb);
+            meters.clipDb = std::max (meters.clipDb, m2.clipDb);
+            for (size_t b = 0; b < 3; ++b) meters.bandGrDb[b] = std::max (meters.bandGrDb[b], m2.bandGrDb[b]);
+            for (size_t b = 0; b < 2; ++b) meters.dynGrDb[b] = std::max (meters.dynGrDb[b], m2.dynGrDb[b]);
+            meters.autoMakeupDb = std::max (meters.autoMakeupDb, m2.autoMakeupDb);
+        }
         meters.matchGainDb = gainToDb (matchGain);
         meters.momentary = loud.getMomentary();
         meters.shortTerm = loud.getShortTerm();
         meters.integrated = loud.getIntegrated();
         meters.loudnessRange = loud.getLoudnessRange();
         meters.loudnessBlocks = loud.getSubBlockCount();
+        meters.momentaryMax = loud.getMomentaryMax();
+        meters.shortTermMax = loud.getShortTermMax();
+        meters.measuredSeconds = loud.getMeasuredSeconds();
         meters.correlation = corrXY / std::sqrt (corrXX * corrYY);
     }
 
 private:
+    bool secondary = false;
+    std::unique_ptr<MasterChain> second;     // the second copies of the effects
+    bool currentLive = false;
+    int osLatency() const noexcept { return currentLive ? 0 : satLatency; }
+    void applyOsLatency() noexcept
+    {
+        for (auto* set : { &satBypassDelay, &clipBypassDelay, &listenDelay })
+            for (auto& d : *set) { d.setDelay (osLatency()); d.reset(); }
+    }
+
+    // Gain-reduction readings of this chain's effects.
+    void moduleMeters (ChainMeters& m) noexcept
+    {
+        m.compGrDb = glue.getReductionDb() * v (kWetComp);
+        m.clipDb = act.clip ? gainToDb (clipRedMax, -100.0) * v (kWetClip) : 0.0;
+        clipRedMax = 1.0;
+        for (size_t b = 0; b < 3; ++b)
+            m.bandGrDb[b] = v (kWetMb) * (v (kMbSt) * bandComp[0][b].getReductionDb() + v (kMbMid) * bandComp[1][b].getReductionDb()
+                                          + v (kMbSide) * bandComp[2][b].getReductionDb());
+        for (size_t b = 0; b < 2; ++b) m.dynGrDb[b] = std::min (dynComp[b].getReductionDb(), -params.dynRangeDb[b]) * v (kWetDyn);
+        m.autoMakeupDb = params.compAutoMakeup ? autoMakeupDb : 0.0;
+    }
+
     // Indices of the smoothed parameters.
     enum
     {
@@ -242,7 +326,7 @@ private:
         kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kWetClip,
         kWetEq, kWetLowCut, kWetStereo, kWetMono, kWetMb, kWetDyn, kWetComp, kWetSat, kWetAutoMakeup,
         kEqSt, kEqMid, kEqSide, kMbSt, kMbMid, kMbSide, kCmpOff, kCmpByp, kCmpDelta, kMonSt, kMonMono, kMonSide,
-        kWetMatch, kMatch0, kNumSmooth = kMatch0 + MatchEq::kBands
+        kWetMatch, kListen, kMatch0, kNumSmooth = kMatch0 + MatchEq::kBands
     };
 
     inline double v (int i) const noexcept { return smooth[(size_t) i].value(); }
@@ -268,6 +352,7 @@ private:
             oneHot (p.compare, 0), oneHot (p.compare, 1), oneHot (p.compare, 2),
             oneHot (p.monitor, 0), oneHot (p.monitor, 1), oneHot (p.monitor, 2),
             on (modMatch, p.matchOn),
+            (p.listen >= 0 && slotActive (p.listen)) ? 1.0 : 0.0,
             p.matchGainsDb[0] * p.matchAmount, p.matchGainsDb[1] * p.matchAmount, p.matchGainsDb[2] * p.matchAmount,
             p.matchGainsDb[3] * p.matchAmount, p.matchGainsDb[4] * p.matchAmount, p.matchGainsDb[5] * p.matchAmount,
             p.matchGainsDb[6] * p.matchAmount, p.matchGainsDb[7] * p.matchAmount, p.matchGainsDb[8] * p.matchAmount,
@@ -372,7 +457,7 @@ private:
                       dyn = false, glue = false, sat = false, clip = false; } act;
 
     // ---- Chain order ------------------------------------------------------------
-    std::array<int, kNumModules> activeOrder { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
+    std::array<int, kMaxSlots> activeOrder { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
     int activeCount = kNumModules;
     bool orderPending = false;
     double duck = 1.0, duckStep = 1.0 / 240.0, duckPhase = 0.0;
@@ -383,6 +468,7 @@ private:
         for (int i = 0; i < activeCount; ++i) if (activeOrder[(size_t) i] == m) return true;
         return false;
     }
+    bool slotActive (int slot) const noexcept { return inActive (slot); }
     double on (int m, bool enabled) const noexcept { return enabled && inActive (m) ? 1.0 : 0.0; }
     bool sameOrder() const noexcept
     {
@@ -395,8 +481,9 @@ private:
     void adoptOrder() noexcept
     {
         activeCount = params.orderCount;
-        for (int i = 0; i < kNumModules; ++i) activeOrder[(size_t) i] = params.order[(size_t) i];
+        for (int i = 0; i < kMaxSlots; ++i) activeOrder[(size_t) i] = params.order[(size_t) i];
         orderPending = false;
+        if (second) second->adoptOrder();
         // Removed modules stop at once (the duck hides it); added ones fade in normally.
         auto off = [this] (int idx) { smooth[(size_t) idx].reset (0.0); };
         if (! inActive (modEq)) { off (kWetEq); off (kWetLowCut); }
@@ -612,8 +699,8 @@ private:
                 const double tb = std::tanh (b);
                 const double norm = 1.0 / (d * (1.0 - tb * tb));
                 auto shaper = [=] (double x) { return x + ((std::tanh (d * x + b) - tb) * norm - x) * m; };
-                const double sl = dc[0].process (os[0].process (l, shaper));
-                const double sr = dc[1].process (os[1].process (r, shaper));
+                const double sl = dc[0].process (currentLive ? shaper (l) : os[0].process (l, shaper));
+                const double sr = dc[1].process (currentLive ? shaper (r) : os[1].process (r, shaper));
                 const double wet = v (kWetSat);
                 l = mix (bl, sl, wet); r = mix (br, sr, wet);
             }
@@ -648,13 +735,29 @@ private:
                     red = std::max (red, a / y);
                     return x < 0.0 ? -y : y;
                 };
-                const double cl = clipOs[0].process (l, clipper);
-                const double cr = clipOs[1].process (r, clipper);
+                const double cl = currentLive ? clipper (l) : clipOs[0].process (l, clipper);
+                const double cr = currentLive ? clipper (r) : clipOs[1].process (r, clipper);
                 clipRedMax = std::max (clipRedMax, red);
                 const double wet = v (kWetClip);
                 l = mix (bl, cl, wet); r = mix (br, cr, wet);
             }
             else { l = bl; r = br; }
+        }
+    }
+
+    inline void runModule (int m, double& l, double& r) noexcept
+    {
+        switch (m)
+        {
+            case modEq:     mod_eq (l, r); break;
+            case modMatch:  mod_match (l, r); break;
+            case modStereo: mod_stereo (l, r); break;
+            case modMulti:  mod_mb (l, r); break;
+            case modDynEq:  mod_dyn (l, r); break;
+            case modGlue:   mod_glue (l, r); break;
+            case modSat:    mod_sat (l, r); break;
+            case modClip:   mod_clip (l, r); break;
+            default: break;
         }
     }
 
@@ -668,30 +771,36 @@ private:
         const double ig = v (kInGain);
         l *= ig; r *= ig;
 
-        // The modules, in the user's order
+        // The effects, in the user's order (second copies run in the secondary chain).
+        // "Listen" captures what one effect changes: its output minus its input,
+        // with the input delayed to match the oversampled stages.
+        listenL = listenR = 0.0;
         for (int i = 0; i < activeCount; ++i)
         {
-            switch (activeOrder[(size_t) i])
+            const int slot = activeOrder[(size_t) i];
+            MasterChain& owner = (isSecondCopy (slot) && second) ? *second : *this;
+            const int m = moduleOfSlot (slot);
+            if (slot == params.listen)
             {
-                case modEq:     mod_eq (l, r); break;
-                case modMatch:  mod_match (l, r); break;
-                case modStereo: mod_stereo (l, r); break;
-                case modMulti:  mod_mb (l, r); break;
-                case modDynEq:  mod_dyn (l, r); break;
-                case modGlue:   mod_glue (l, r); break;
-                case modSat:    mod_sat (l, r); break;
-                case modClip:   mod_clip (l, r); break;
-                default: break;
+                double pl = l, pr = r;
+                if (m == modSat || m == modClip) { pl = listenDelay[0].process (pl); pr = listenDelay[1].process (pr); }
+                owner.runModule (m, l, r);
+                listenL = l - pl; listenR = r - pr;
             }
+            else owner.runModule (m, l, r);
         }
-        // Saturator and clipper latency compensation: when a module is removed
-        // from the chain its delay still applies, so total latency never changes.
-        for (int m : { (int) modSat, (int) modClip })
-            if (! inActive (m))
-            {
-                auto& d = (m == modSat) ? satBypassDelay : clipBypassDelay;
-                l = d[0].process (l); r = d[1].process (r);
-            }
+        // Saturator and clipper latency compensation: when one isn't in the chain
+        // its delay still applies, so the total latency never changes.
+        for (MasterChain* c : { this, second.get() })
+        {
+            if (c == nullptr) continue;
+            for (int m : { (int) modSat, (int) modClip })
+                if (! c->inActive (m))
+                {
+                    auto& d = (m == modSat) ? c->satBypassDelay : c->clipBypassDelay;
+                    l = d[0].process (l); r = d[1].process (r);
+                }
+        }
 
         // Order changes: the duck sits here, before the drive and limiter, so the
         // silent stretch travels through the limiter's lookahead delay together
@@ -754,6 +863,15 @@ private:
             const double ol = ws * l + wm * m + wd * sd;
             const double orr = ws * r + wm * m + wd * sd;
             l = ol; r = orr;
+        }
+
+        // Listen: hear only what one effect changes (monitoring only)
+        if (v (kListen) > 0.0)
+        {
+            const double c = dbToGainCached();
+            const double w = v (kListen);
+            l = mix (l, std::clamp (listenL, -c, c), w);
+            r = mix (r, std::clamp (listenR, -c, c), w);
         }
 
         // Dither
@@ -836,6 +954,8 @@ private:
     std::array<Oversampler4x, 2> clipOs;
     std::array<DelayLine, 2> clipBypassDelay;
     double clipRedMax = 1.0;
+    std::array<DelayLine, 2> listenDelay;
+    double listenL = 0.0, listenR = 0.0;
     int satLatency = 0;
     TruePeakLimiter limiter;
     double currentLookahead = -1.0;

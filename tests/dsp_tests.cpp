@@ -630,6 +630,74 @@ static void testChainOrder()
     }
 }
 
+static void testCopiesListenLive()
+{
+    const double fs = 48000.0;
+    auto toneGainDb = [&] (MasterChain& c, double freq, double amp = 0.1)
+    {
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = amp * std::sin (2 * kPi * freq / fs * i); }, (int) fs, L, R, (int) fs / 2);
+        return rmsDb (L) - gainToDb (amp / std::sqrt (2.0));
+    };
+
+    // 1) Two EQ copies in series add up: +3 dB bell in each -> +6 dB.
+    {
+        auto p = allOff(); p.eqOn = true; p.lowCutOn = false; p.lowMidHz = 300.0; p.lowMidDb = 3.0; p.lowMidQ = 1.0;
+        auto p2 = p;
+        setOrder (p, { modEq, modEq + kNumModules });
+        MasterChain c; c.setParams (p, &p2); c.prepare (fs);
+        const double g = toneGainDb (c, 300.0);
+        check (std::abs (g - 6.0) < 0.05, "EQ used twice: two +3 dB bells give +6 dB", g);
+    }
+    // 2) The second copy has its own settings: copy 1 is +6 dB but not in the chain, copy 2 is flat.
+    {
+        auto p = allOff(); p.eqOn = true; p.lowCutOn = false; p.lowMidHz = 300.0; p.lowMidDb = 6.0;
+        auto p2 = allOff(); p2.eqOn = true; p2.lowCutOn = false;
+        setOrder (p, { modEq + kNumModules });
+        MasterChain c; c.setParams (p, &p2); c.prepare (fs);
+        const double g = toneGainDb (c, 300.0);
+        check (std::abs (g) < 0.01, "second EQ copy uses its own (flat) settings", g);
+    }
+    // 3) Listen: hear only what an effect changes. A +6.02 dB bell (x2) on a tone -> the difference equals the tone.
+    {
+        auto p = allOff(); p.eqOn = true; p.lowCutOn = false; p.highMidHz = 1000.0; p.highMidDb = 6.0206; p.highMidQ = 1.0;
+        p.listen = modEq;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        const double g = toneGainDb (c, 1000.0);
+        check (std::abs (g) < 0.1, "Listen on a +6 dB bell returns what it adds (about the tone itself, dB)", g);
+    }
+    // 4) Live mode: about 0.5 ms latency, bit-exact when nothing processes, ceiling still held (sample peak).
+    {
+        auto p = allOff(); p.liveMode = true;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        const int lat = c.getLatencySamples();
+        std::mt19937 rng (3); std::uniform_real_distribution<double> ud (-0.9, 0.9);
+        std::vector<double> in (5120), L, R; // a whole number of 256-sample blocks
+        for (auto& x : in) x = ud (rng);
+        runChain (c, [&] (int i, double& l, double& r) { l = r = in[(size_t) i]; }, (int) in.size(), L, R);
+        double err = 0;
+        for (size_t i = (size_t) lat; i < L.size(); ++i) err = std::max (err, std::abs (L[i] - in[i - (size_t) lat]));
+        check (lat <= 24 && err == 0.0, "Live mode: latency <= 24 samples at 48 kHz and bit-exact bypass (samples)", lat);
+
+        ChainParams q; q.liveMode = true; q.limGainDb = 12.0; q.satOn = true; q.clipOn = true;
+        MasterChain c2; c2.setParams (q); c2.prepare (fs);
+        std::normal_distribution<double> nd (0.0, 0.3);
+        std::vector<double> L2, R2;
+        runChain (c2, [&] (int, double& l, double& r) { l = nd (rng); r = nd (rng); }, 48000, L2, R2, 4800);
+        double pk = 0; for (size_t i = 0; i < L2.size(); ++i) pk = std::max ({ pk, std::abs (L2[i]), std::abs (R2[i]) });
+        check (pk <= dbToGain (-1.0) + 1e-12, "Live mode: sample peak <= ceiling with +12 dB drive (dBFS)", gainToDb (pk));
+    }
+    // 5) Loudness report figures: maxima and measured time.
+    {
+        MasterChain c; auto p = allOff(); c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = dbToGain (-20.0) * std::sin (2 * kPi * 997.0 / fs * i); }, (int) fs * 5, L, R);
+        const auto& m = c.getMeters();
+        check (std::abs (m.momentaryMax + 20.0) < 0.1 && std::abs (m.shortTermMax + 20.0) < 0.1 && std::abs (m.measuredSeconds - 5.0) < 0.15,
+               "report figures: momentary/short-term max -20 LUFS, ~5 s measured", m.measuredSeconds);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -647,6 +715,7 @@ int main()
     testToggleStress();
     testMatchEq();
     testChainOrder();
+    testCopiesListenLive();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

@@ -44,7 +44,13 @@ The **Chain** bar under the header shows the order your audio flows through, lef
 * **Put one back:** click **+ Add** and pick it. It's added at the end of your effects; drag it where you want.
 * **Reset** puts everything back in the standard order.
 
-Blocks marked **(off)** are in the chain but switched off with their panel's ON button. "Removed" takes an effect out of the path completely; "off" leaves it in place, ready to switch on.
+**Dimmed blocks** are in the chain but switched off with their panel's ON button. "Removed" takes an effect out of the path completely; "off" leaves it in place, ready to switch on.
+
+### Using an effect twice
+Click **+ Add** and choose, for example, **EQ (second copy)**. A block called **EQ 2** appears, with completely separate settings, so you can drag it anywhere, such as a gentle EQ at the start and a corrective one after the compressor. **Click a block** to show that copy in its panel; the panel's title says **(2nd)** when it's showing the second copy. Every effect except Match EQ can be used twice.
+
+### Listening to one effect
+Click the **headphones** on a block to hear **only what that effect changes**, for example just the harshness a Dynamic EQ band removes, or just what the Glue Comp squashes. The "CHAIN" label turns into an orange **LISTEN** while it's on; click the headphones again to go back to normal. Like Bypass and Delta, this only changes what you hear, never the meters or your export settings, but remember to turn it off before you export.
 
 **Drive → Limiter → Output always stay last.** The limiter has to be the final stage, or it couldn't guarantee your ceiling, and the meters, Bypass/Delta and dither come after it.
 
@@ -124,6 +130,7 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 * **Release / Auto Rel:** leave Auto Rel on.
 * **Lookahead:** 2 ms is a good default. Longer is smoother on drums but adds a little delay.
 * **True Peak:** keep on. It catches peaks that occur *between* samples, which would otherwise distort after MP3/AAC conversion.
+* **Live:** lowest-latency mode (about 0.5 ms) for recording or performing through Master Blaster. It uses a simpler sample-peak limiter and switches off oversampling, so **turn it off before you export** your final master.
 * **Dither:** only turn on when exporting a **16-bit** file (for example a CD master), and only if your DAW isn't already adding dither.
 
 ---
@@ -162,6 +169,7 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 ## 6. Handy extras
 * **A / B / C / D:** four snapshots of all settings. Click a letter to store the current settings there and switch. Great for comparing two ideas.
 * **Undo / Redo:** for every change, including presets and Auto Match.
+* **Save report:** writes a small text file with your song's loudness figures (integrated, maximums, LRA, true peak, PLR), the target and the effects chain. Handy when a label, distributor or mastering client asks for specs. Press **Reset**, play the whole song from the start, then click **Save report**.
 * **Save:** stores your own presets; they appear under *User* in the preset menu.
 * **Resizing:** drag the bottom-right corner to make the window bigger or smaller.
 

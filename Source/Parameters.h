@@ -52,23 +52,45 @@ inline float parseValue (const juce::String& text)
     return v;
 }
 
+// Parameters shared by the whole chain. Everything else belongs to one effect and
+// exists twice: the second copy's id has the suffix "_2" (Match EQ is single-copy).
+inline bool isGlobalParam (const juce::String& id)
+{
+    static const juce::StringArray globals { "inGain", "limOn", "limGain", "limCeiling", "limRelease", "lookahead",
+                                             "autoRelease", "truePeak", "dither", "targetLufs", "liveMode" };
+    return globals.contains (id) || id.startsWith ("match");
+}
+inline juce::String paramIdForCopy (const juce::String& id, int copy)
+{
+    return (copy == 2 && ! isGlobalParam (id)) ? id + "_2" : id;
+}
+
 inline APVTS::ParameterLayout createLayout()
 {
     using namespace juce;
     APVTS::ParameterLayout layout;
     const int v = 1; // parameter version hint
+    // The effect parameters are declared once below and created twice (copy 1, then copy 2).
+    int copy = 1;
+    auto skip = [&copy] (const String& id) { return copy == 2 && isGlobalParam (id); };
+    auto pid = [&copy] (const String& id) { return paramIdForCopy (id, copy); };
+    auto pname = [&copy] (const String& name) { return copy == 2 ? "2: " + name : name; };
     auto fl = [&] (const String& id, const String& name, NormalisableRange<float> range, float def, const String& unit)
     {
-        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { id, v }, name, range, def,
+        if (skip (id)) return;
+        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { pid (id), v }, pname (name), range, def,
                                                              AudioParameterFloatAttributes()
                                                                  .withLabel (unit)
                                                                  .withStringFromValueFunction (formatter (unit))
                                                                  .withValueFromStringFunction ([] (const String& t) { return parseValue (t); })));
     };
     auto bo = [&] (const String& id, const String& name, bool def)
-    { layout.add (std::make_unique<AudioParameterBool> (ParameterID { id, v }, name, def)); };
+    { if (! skip (id)) layout.add (std::make_unique<AudioParameterBool> (ParameterID { pid (id), v }, pname (name), def)); };
     auto ch = [&] (const String& id, const String& name, const StringArray& c, int def)
-    { layout.add (std::make_unique<AudioParameterChoice> (ParameterID { id, v }, name, c, def)); };
+    { if (! skip (id)) layout.add (std::make_unique<AudioParameterChoice> (ParameterID { pid (id), v }, pname (name), c, def)); };
+
+    for (copy = 1; copy <= 2; ++copy)
+    {
 
     fl ("inGain", "Input Gain", { -24.0f, 24.0f, 0.01f }, 0.0f, "dB");
 
@@ -161,6 +183,8 @@ inline APVTS::ParameterLayout createLayout()
     ch ("dither", "Dither", ditherChoices, 0);
 
     fl ("targetLufs", "Target Loudness", { -24.0f, -5.0f, 0.1f }, -14.0f, "LUFS");
+    bo ("liveMode", "Live Mode", false);
+    }
     return layout;
 }
 
@@ -170,10 +194,12 @@ inline APVTS::ParameterLayout createLayout()
 class ParamReader
 {
 public:
-    explicit ParamReader (APVTS& s)
+    // copy 2 reads the second-copy parameters of every effect (shared ones are the same).
+    explicit ParamReader (APVTS& s, int copy = 1)
     {
-        auto r = [&s] (const juce::String& id)
+        auto r = [&s, copy] (const juce::String& baseId)
         {
+            const auto id = paramIdForCopy (baseId, copy);
             auto* p = s.getRawParameterValue (id);
             jassert (p != nullptr);
             return p;
@@ -211,6 +237,7 @@ public:
         clipOn = r ("clipOn"); clipLevel = r ("clipLevel"); clipSoft = r ("clipSoft");
         limOn = r ("limOn"); limGain = r ("limGain"); limCeiling = r ("limCeiling"); limRelease = r ("limRelease");
         lookahead = r ("lookahead"); autoRelease = r ("autoRelease"); truePeak = r ("truePeak"); dither = r ("dither");
+        liveMode = r ("liveMode");
     }
 
     void read (mb::ChainParams& p) const noexcept
@@ -252,6 +279,7 @@ public:
         p.lookaheadMs = lookaheadMs[juce::jlimit (0, 4, (int) std::lround (g (lookahead)))];
         p.autoRelease = b (autoRelease); p.truePeak = b (truePeak);
         p.dither = juce::jlimit (0, 3, (int) std::lround (g (dither)));
+        p.liveMode = b (liveMode);
     }
 
 private:
@@ -261,14 +289,15 @@ private:
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
-    P clipOn, clipLevel, clipSoft, matchOn, matchAmount;
+    P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
     std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {};
 };
 // Tooltip text for every control.
-inline juce::String tooltipFor (const juce::String& id)
+inline juce::String tooltipFor (const juce::String& idIn)
 {
+    const auto id = idIn.endsWith ("_2") ? idIn.dropLastCharacters (2) : idIn; // second copies share the text
     static const std::map<juce::String, juce::String> tips {
         { "inGain", "Input trim before all processing." },
         { "eqOn", "EQ on/off (click-free crossfade)." },
@@ -310,6 +339,7 @@ inline juce::String tooltipFor (const juce::String& id)
         { "autoRelease", "Program-dependent limiter release." },
         { "truePeak", "Detect inter-sample (true) peaks with 16x interpolation." },
         { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither." },
+        { "liveMode", "Live mode: lowest latency (about 0.5 ms) for tracking or performing through the master bus. Uses a sample-peak limiter (inter-sample peaks aren't caught) and turns off oversampling. Switch it off before exporting." },
         { "targetLufs", "Integrated loudness target for Auto Match. Streaming: -14, Apple: -16, broadcast: -23." },
     };
     if (auto it = tips.find (id); it != tips.end()) return it->second;

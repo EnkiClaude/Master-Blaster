@@ -6,12 +6,14 @@ MasterBlasterProcessor::MasterBlasterProcessor()
                           .withInput ("Input", juce::AudioChannelSet::stereo(), true)
                           .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       state (*this, &undoManager, "MasterBlaster", mbp::createLayout()),
-      reader (state)
+      reader (state), reader2 (state, 2)
 {
     state.state.addListener (this);
     syncOrderFromState();
     reader.read (params);
-    chain.setParams (params);
+    reader2.read (params2);
+    unpackOrder (params);
+    chain.setParams (params, &params2);
 }
 
 bool MasterBlasterProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -25,12 +27,9 @@ void MasterBlasterProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
 {
     currentSampleRate = sampleRate;
     reader.read (params);
-    {
-        const uint64_t packed = packedOrder.load (std::memory_order_acquire);
-        params.orderCount = (int) (packed >> 56);
-        for (int i = 0; i < mb::kNumModules; ++i) params.order[(size_t) i] = (int) ((packed >> (4 * i)) & 0xF);
-    }
-    chain.setParams (params);
+    unpackOrder (params);
+    reader2.read (params2);
+    chain.setParams (params, &params2);
     chain.prepare (sampleRate);
     scratch.setSize (2, juce::jmax (512, samplesPerBlock), false, true, false);
     setLatencySamples (chain.getLatencySamples());
@@ -48,13 +47,11 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
 
     reader.read (params);
     params.compare = compare.load (std::memory_order_relaxed);
-    {
-        const uint64_t packed = packedOrder.load (std::memory_order_acquire);
-        params.orderCount = (int) (packed >> 56);
-        for (int i = 0; i < mb::kNumModules; ++i) params.order[(size_t) i] = (int) ((packed >> (4 * i)) & 0xF);
-    }
+    unpackOrder (params);
+    reader2.read (params2);
     params.monitor = monitor.load (std::memory_order_relaxed);
-    chain.setParams (params);
+    params.listen = listenSlot.load (std::memory_order_relaxed);
+    chain.setParams (params, &params2);
     if (chain.applyLookaheadIfChanged()) setLatencySamples (chain.getLatencySamples());
 
     const int n = buffer.getNumSamples();
@@ -119,6 +116,9 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
     meters.autoMakeup.store ((float) m.autoMakeupDb);
     meters.clip.store ((float) m.clipDb);
     meters.loudnessRange.store ((float) m.loudnessRange);
+    meters.momentaryMax.store ((float) m.momentaryMax);
+    meters.shortTermMax.store ((float) m.shortTermMax);
+    meters.measuredSeconds.store ((float) m.measuredSeconds);
     // Loudness history: one entry per new 100 ms block
     if (m.loudnessBlocks < lastLoudnessBlock) lastLoudnessBlock = m.loudnessBlocks; // meter was reset
     if (m.loudnessBlocks > lastLoudnessBlock)
@@ -196,14 +196,21 @@ juce::String MasterBlasterProcessor::orderToString (const std::vector<int>& orde
     return parts.joinIntoString (",");
 }
 
+void MasterBlasterProcessor::unpackOrder (mb::ChainParams& p) const noexcept
+{
+    const uint64_t packed = packedOrder.load (std::memory_order_acquire);
+    p.orderCount = (int) (packed >> 60);
+    for (int i = 0; i < 15; ++i) p.order[(size_t) i] = (int) ((packed >> (4 * i)) & 0xF);
+}
+
 std::vector<int> MasterBlasterProcessor::orderFromString (const juce::String& text)
 {
     std::vector<int> order;
-    bool seen[mb::kNumModules] {};
+    bool seen[mb::kMaxSlots] {};
     for (auto& t : juce::StringArray::fromTokens (text, ",", ""))
     {
         const int m = t.trim().getIntValue();
-        if (t.trim().containsOnly ("0123456789") && t.trim().isNotEmpty() && m >= 0 && m < mb::kNumModules && ! seen[m])
+        if (t.trim().containsOnly ("0123456789") && t.trim().isNotEmpty() && mb::slotAllowed (m) && ! seen[m])
         {
             seen[m] = true;
             order.push_back (m);
@@ -222,7 +229,7 @@ void MasterBlasterProcessor::setChainOrder (const std::vector<int>& order)
 {
     std::vector<int> clean;
     for (int m : order)
-        if (m >= 0 && m < mb::kNumModules && std::find (clean.begin(), clean.end(), m) == clean.end()) clean.push_back (m);
+        if (mb::slotAllowed (m) && std::find (clean.begin(), clean.end(), m) == clean.end()) clean.push_back (m);
     state.state.setProperty ("chainOrder", orderToString (clean), &undoManager); // listener updates the audio thread
     syncOrderFromState();
 }
@@ -230,8 +237,9 @@ void MasterBlasterProcessor::setChainOrder (const std::vector<int>& order)
 void MasterBlasterProcessor::syncOrderFromState()
 {
     const auto order = getChainOrder();
-    uint64_t packed = (uint64_t) order.size() << 56;
-    for (size_t i = 0; i < order.size(); ++i) packed |= (uint64_t) order[i] << (4 * i);
+    const size_t n = std::min<size_t> (order.size(), 15);
+    uint64_t packed = (uint64_t) n << 60;
+    for (size_t i = 0; i < n; ++i) packed |= (uint64_t) order[i] << (4 * i);
     packedOrder.store (packed, std::memory_order_release);
 }
 
@@ -411,6 +419,46 @@ void MasterBlasterProcessor::readHistory (float* shortTerm, float* momentary, in
         shortTerm[i] = valid ? histShort[(size_t) (idx % historySize)] : -150.0f;
         momentary[i] = valid ? histMomentary[(size_t) (idx % historySize)] : -150.0f;
     }
+}
+
+juce::String MasterBlasterProcessor::loudnessReport() const
+{
+    auto f = [] (float v, int dec, const char* unit) { return v < -69.0f ? juce::String ("--") : juce::String (v, dec) + " " + unit; };
+    const float integrated = meters.integrated.load(), tp = meters.truePeakMax.load();
+    const auto& st = state;
+    auto val = [&st] (const char* id) { return st.getRawParameterValue (id)->load(); };
+    juce::StringArray order;
+    for (int slot : getChainOrder())
+        order.add (juce::String (mb::moduleName (mb::moduleOfSlot (slot))) + (mb::isSecondCopy (slot) ? " 2" : ""));
+
+    juce::String r;
+    r << "Master Blaster loudness report\n"
+      << "==============================\n"
+      << "Date:            " << juce::Time::getCurrentTime().toString (true, true, false, true) << "\n"
+      << "Plugin version:  " <<
+#ifdef JucePlugin_VersionString
+                                JucePlugin_VersionString
+#else
+                                "dev"
+#endif
+                             << "\n"
+      << "Preset:          " << currentPresetName << "\n"
+      << "Sample rate:     " << juce::String (currentSampleRate, 0) << " Hz\n"
+      << "Measured:        " << juce::String (meters.measuredSeconds.load(), 1) << " s (since the last Reset)\n\n"
+      << "Integrated loudness:   " << f (integrated, 1, "LUFS") << "\n"
+      << "Target:                " << juce::String (val ("targetLufs"), 1) << " LUFS"
+      << (integrated > -69.0f ? "  (" + juce::String (integrated - val ("targetLufs"), 1) + " LU from target)" : juce::String()) << "\n"
+      << "Max short-term (3 s):  " << f (meters.shortTermMax.load(), 1, "LUFS") << "\n"
+      << "Max momentary (0.4 s): " << f (meters.momentaryMax.load(), 1, "LUFS") << "\n"
+      << "Loudness range (LRA):  " << (integrated > -69.0f ? juce::String (meters.loudnessRange.load(), 1) + " LU" : juce::String ("--")) << "\n"
+      << "True peak (max):       " << (tp > -100.0f ? juce::String (tp, 1) + " dBTP" : juce::String ("--")) << "\n"
+      << "Peak to loudness (PLR):" << (integrated > -69.0f && tp > -100.0f ? juce::String (tp - integrated, 1) + " dB" : juce::String ("--")) << "\n\n"
+      << "Ceiling:               " << juce::String (val ("limCeiling"), 1) << " dBTP"
+      << (val ("liveMode") > 0.5f ? "  (Live mode was on: sample-peak limiting)" : "") << "\n"
+      << "Effects chain:         " << (order.isEmpty() ? juce::String ("(none)") : order.joinIntoString (" > ")) << " > Drive > Limiter\n"
+      << "\nMeasured to ITU-R BS.1770-4 / EBU R128 (LRA: EBU Tech 3342). Play the whole song from the start after\n"
+      << "pressing Reset for a complete integrated / LRA / true-peak reading.\n";
+    return r;
 }
 
 void MasterBlasterProcessor::readScope (float* left, float* right, int num) const
