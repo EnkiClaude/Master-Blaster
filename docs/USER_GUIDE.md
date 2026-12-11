@@ -28,7 +28,7 @@ This guide is written for musicians, not engineers. You don't need to understand
 1. Put Master Blaster as the **last plugin on your master bus**.
 2. Pick a **preset** close to your style (top-left menu), for example *Streaming -14*, *Loud EDM / Club* or *Gentle Acoustic*.
 3. Play the **loudest part** of your song.
-4. Check the **Target** knob on the right (−14 LUFS is right for Spotify, YouTube and Apple Music) and press **Auto Match**. It listens, turns the limiter's Drive up or down, and repeats until your song hits the target.
+4. Check the **Target** knob on the right (−14 LUFS is right for Spotify, YouTube and Apple Music) and press **Auto Match**. It listens, sets the limiter's **Drive** to hit the target (usually in 2–4 listening passes of 6 seconds), and finishes with a short verdict, such as "Limiter working gently: clean".
 5. Press **Bypass** to compare with the original at the *same loudness*. If the processed version sounds better, you're done. If not, read on.
 
 ---
@@ -134,6 +134,14 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 * **Dither:** only turn on when exporting a **16-bit** file (for example a CD master), and only if your DAW isn't already adding dither.
 
 ---
+
+### How Auto Match works
+* **It only sets the loudness, never the tone.** It turns the limiter's **Drive** knob. Your EQ, compression, saturation and chain order are left alone, so do your shaping first and run Auto Match last. If you change things afterwards, run it again.
+* **It aims straight for the target.** After the first move it learns how your mix responds to Drive, so it gets there in a few passes. If you've already been playing the song since the last **Reset**, the first pass is instant.
+* **It shares the work with the Clipper.** If the Clipper is in the chain and switched on, and the limiter is working hard (more than about 3 dB), Auto Match lowers the Clipper's **Level** a little, by up to 3 dB and never below −3 dB, so the clipper shaves the sharpest peaks and the limiter works less. It then re-checks the loudness.
+* **It tells you how it went.** For example: "On target: −14.0 LUFS (drive +6.2 dB). Limiter working moderately (2.8 dB): fine for most music." If the limiter is working hard, or the master is very dense, it says so and suggests what to try. If the target can't be reached cleanly, it stops and explains why instead of pushing harder.
+* **It keeps going with the window closed**, and you can click **Stop Auto Match** at any time.
+* **One Undo** reverts everything it changed.
 
 ## 5. Checking your master
 

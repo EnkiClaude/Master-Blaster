@@ -1,5 +1,6 @@
 // Numerical tests for the Master Blaster DSP core. They don't need JUCE.
 #include "../Source/dsp/MasterChain.h"
+#include "../Source/dsp/AutoMatch.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -698,6 +699,79 @@ static void testCopiesListenLive()
     }
 }
 
+// A simple stand-in for a mix: loudness before the limiter rises 1:1 with drive;
+// the limiter's average gain reduction grows with how far the peaks exceed the
+// ceiling, and the clipper shaves part of those peaks first.
+struct SimMix
+{
+    double base = -20.0, crest = 14.0, ceiling = -1.0;
+    AutoMatchMeasurement measure (const AutoMatchSettings& s) const
+    {
+        const double pre = base + s.drive;
+        const double shave = s.clipperActive ? 1.0 + 0.8 * (0.0 - s.clipLevelDb) : 0.0;
+        const double over = std::max (0.0, pre + crest - shave - ceiling);
+        AutoMatchMeasurement m;
+        m.avgLimiterGrDb = 0.45 * over;
+        m.maxLimiterGrDb = over;
+        m.integratedLufs = pre - 0.85 * m.avgLimiterGrDb - 0.15 * shave;
+        m.truePeakDb = ceiling;
+        return m;
+    }
+};
+
+static void testAutoMatchLogic()
+{
+    auto run = [] (SimMix mix, AutoMatchSettings s, AutoMatchAction& last, AutoMatchMeasurement& lastM)
+    {
+        AutoMatchLogic logic; logic.start();
+        for (int i = 0; i < 12; ++i)
+        {
+            lastM = mix.measure (s);
+            last = logic.next (lastM, s);
+            if (last.kind == AutoMatchAction::setDrive) s.drive = last.value;
+            else if (last.kind == AutoMatchAction::setClipLevel) s.clipLevelDb = last.value;
+            else break;
+        }
+        return std::make_pair (logic.passCount(), s);
+    };
+    // 1) Converges quickly to a streaming target from the default drive.
+    {
+        AutoMatchSettings s; s.targetLufs = -10.0;
+        AutoMatchAction a; AutoMatchMeasurement m;
+        const auto [passes, fin] = run (SimMix(), s, a, m);
+        check (a.kind == AutoMatchAction::done && std::abs (m.integratedLufs + 10.0) < 0.3 && passes <= 4,
+               "Auto Match reaches -10 LUFS in <= 4 passes (passes)", passes);
+    }
+    // 2) A loud target with the clipper available: the clipper takes some of the work.
+    {
+        AutoMatchSettings s; s.targetLufs = -8.0; s.clipperActive = true;
+        AutoMatchAction a; AutoMatchMeasurement withClip, noClip;
+        const auto [p1, f1] = run (SimMix(), s, a, withClip);
+        const bool done1 = a.kind == AutoMatchAction::done;
+        s.clipperActive = false;
+        run (SimMix(), s, a, noClip);
+        check (done1 && f1.clipLevelDb < 0.0 && withClip.avgLimiterGrDb < noClip.avgLimiterGrDb,
+               "Auto Match lowers the clipper level so the limiter works less (limiter GR dB with clipper)", withClip.avgLimiterGrDb);
+        std::printf ("       (limiter GR without clipper: %.2f dB; clipper level set to %.1f dB; %d passes)\n", noClip.avgLimiterGrDb, f1.clipLevelDb, p1);
+    }
+    // 3) An impossible target stops with advice instead of looping.
+    {
+        AutoMatchSettings s; s.targetLufs = -2.0;
+        AutoMatchAction a; AutoMatchMeasurement m;
+        run (SimMix(), s, a, m);
+        check (a.kind == AutoMatchAction::gaveUp && a.message.find ("Try") != std::string::npos,
+               "Auto Match gives up with advice on an unreachable target", 1);
+    }
+    // 4) The summary warns when the limiter is working hard.
+    {
+        AutoMatchSettings s; s.targetLufs = -7.0;
+        AutoMatchAction a; AutoMatchMeasurement m;
+        run (SimMix(), s, a, m);
+        check (a.kind == AutoMatchAction::done && a.message.find ("working hard") != std::string::npos,
+               "Auto Match summary warns when the limiter works hard", m.avgLimiterGrDb);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -716,6 +790,7 @@ int main()
     testMatchEq();
     testChainOrder();
     testCopiesListenLive();
+    testAutoMatchLogic();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

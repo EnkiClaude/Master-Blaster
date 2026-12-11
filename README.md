@@ -37,7 +37,12 @@ Workflow tools:
 * **Presets:** 11 factory starting points (Streaming −14, Apple −16, Loud EDM, Hip-Hop, Rock, Gentle Acoustic, Podcast −16, Broadcast −23, De-harsh, Wide & Bright…), plus saving your own. Factory presets also appear as host programs.
 * **A/B/C/D snapshots:** switch between whole settings instantly. They're saved with your session.
 * **Undo/Redo** for every change, including preset loads and Auto Match.
-* **Auto Match:** measures integrated loudness, adjusts the limiter drive, and repeats until the output is on target.
+* **Auto Match:**
+  * a secant search on the limiter Drive (learns LU per dB as the limiter engages), usually 2–4 passes of 6 s; the first pass is instant if a measurement already exists,
+  * lets the Clipper take some of the work when it's in the chain and the limiter averages more than 3 dB,
+  * finishes with a verdict on limiter load and density, or stops with advice if the target is out of reach,
+  * runs on the plugin's message-thread timer, so it works with the window closed, and one Undo reverts it.
+  * The decision logic (`Source/dsp/AutoMatch.h`) is tested against a simulated mix and end to end with real audio.
 * Tooltips on every control. Click a knob's value to type one ("3.5k" works). Double-click a knob to reset it. Switching a module off dims its controls.
 
 [`docs/RESEARCH.md`](docs/RESEARCH.md) explains the mastering practice and DSP research behind each choice.

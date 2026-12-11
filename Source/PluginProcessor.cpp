@@ -505,3 +505,128 @@ void MasterBlasterProcessor::readAnalyzer (float* dest, int num) const
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new MasterBlasterProcessor(); }
+
+//==============================================================================
+void AutoMatchRunner::start()
+{
+    logic.start();
+    running = true;
+    verified = false;
+    proc.undoManager.beginNewTransaction(); // one Undo restores everything Auto Match changed
+    beginListening (true);
+    startTimerHz (20);
+}
+
+void AutoMatchRunner::cancel()
+{
+    running = false;
+    stopTimer();
+    setStatus ("Auto Match cancelled.");
+}
+
+void AutoMatchRunner::beginListening (bool allowExisting)
+{
+    // If you've been playing since the last Reset, use that measurement right away.
+    const bool haveMeasurement = proc.meters.measuredSeconds.load() >= (float) listenSeconds && proc.meters.integrated.load() > -69.0f;
+    grSum = grMax = 0.0;
+    grCount = 0;
+    if (allowExisting && haveMeasurement)
+    {
+        listenStartMs = -1.0e9; // evaluate on the next tick
+        grSum = proc.meters.limGr.load(); grCount = 1; grMax = grSum;
+        return;
+    }
+    proc.requestLoudnessReset();
+    listenStartMs = juce::Time::getMillisecondCounterHiRes();
+    setStatus ("Listening... (pass " + juce::String (logic.passCount() + 1) + ")");
+}
+
+mb::AutoMatchSettings AutoMatchRunner::currentSettings (juce::String& clipParamId) const
+{
+    auto& st = proc.state;
+    auto val = [&st] (const juce::String& id) { return (double) st.getRawParameterValue (id)->load(); };
+    mb::AutoMatchSettings s;
+    s.targetLufs = val ("targetLufs");
+    s.drive = val ("limGain");
+    const auto range = st.getParameterRange ("limGain");
+    s.driveMin = range.start; s.driveMax = range.end;
+    // The clipper can share the work if a copy of it is in the chain and switched on.
+    const auto order = proc.getChainOrder();
+    auto inChain = [&order] (int slot) { return std::find (order.begin(), order.end(), slot) != order.end(); };
+    clipParamId.clear();
+    if (inChain (mb::modClip) && val ("clipOn") > 0.5) clipParamId = "clipLevel";
+    else if (inChain (mb::modClip + mb::kNumModules) && val ("clipOn_2") > 0.5) clipParamId = "clipLevel_2";
+    s.clipperActive = clipParamId.isNotEmpty();
+    if (s.clipperActive) s.clipLevelDb = val (clipParamId);
+    return s;
+}
+
+void AutoMatchRunner::setParam (const juce::String& id, float plainValue)
+{
+    auto* p = proc.state.getParameter (id);
+    const auto range = proc.state.getParameterRange (id);
+    p->beginChangeGesture();
+    p->setValueNotifyingHost (range.convertTo0to1 (juce::jlimit (range.start, range.end, plainValue)));
+    p->endChangeGesture();
+}
+
+void AutoMatchRunner::timerCallback()
+{
+    if (! running) { stopTimer(); return; }
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    const double elapsed = (now - listenStartMs) / 1000.0;
+    const float gr = proc.meters.limGr.load();
+    grSum += gr; grMax = std::max (grMax, (double) gr); ++grCount;
+
+    const float measured = proc.meters.measuredSeconds.load();
+    const float integrated = proc.meters.integrated.load();
+    const bool resetSeen = elapsed > 0.5; // the meter reset has reached the audio thread
+    if (! (resetSeen && measured >= (float) listenSeconds && integrated > -69.0f))
+    {
+        if (elapsed > 25.0 && integrated <= -69.0f)
+        {
+            running = false; stopTimer();
+            setStatus ("Auto Match: no audio playing. Start playback (a loud section), then press Auto Match again.");
+        }
+        else if (listenStartMs > 0.0)
+            setStatus ("Listening... " + juce::String (juce::jmax (0.0, listenSeconds - (double) measured), 1)
+                       + " s  (pass " + juce::String (logic.passCount() + 1) + ")");
+        return;
+    }
+
+    mb::AutoMatchMeasurement m;
+    m.integratedLufs = integrated;
+    m.avgLimiterGrDb = grCount > 0 ? grSum / grCount : 0.0;
+    m.maxLimiterGrDb = grMax;
+    m.truePeakDb = proc.meters.truePeakMax.load();
+    juce::String clipId;
+    const auto settings = currentSettings (clipId);
+    const auto action = logic.next (m, settings);
+    switch (action.kind)
+    {
+        case mb::AutoMatchAction::setDrive:
+            setParam ("limGain", (float) action.value);
+            setStatus (action.message);
+            beginListening (false);
+            break;
+        case mb::AutoMatchAction::setClipLevel:
+            if (clipId.isNotEmpty()) setParam (clipId, (float) action.value);
+            setStatus (action.message);
+            beginListening (false);
+            break;
+        case mb::AutoMatchAction::done:
+        case mb::AutoMatchAction::gaveUp:
+            if (grCount < 20 && ! verified)
+            {
+                // Finished on the measurement you'd already made: listen once more so the
+                // verdict on the limiter is based on a proper average, not a single reading.
+                verified = true;
+                beginListening (false);
+                setStatus ("On target; checking how hard the limiter is working...");
+                break;
+            }
+            running = false; stopTimer();
+            setStatus (action.message);
+            break;
+    }
+}

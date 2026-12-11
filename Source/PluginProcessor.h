@@ -2,6 +2,41 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Parameters.h"
 #include "Presets.h"
+#include "dsp/AutoMatch.h"
+
+class MasterBlasterProcessor;
+
+// Runs Auto Match on the message thread (a timer owned by the plugin), so it
+// keeps going even when the plugin window is closed. Each pass: reset the
+// loudness meter, listen for 6 s of audio while averaging the limiter's gain
+// reduction, then ask mb::AutoMatchLogic for the next move.
+class AutoMatchRunner : private juce::Timer
+{
+public:
+    explicit AutoMatchRunner (MasterBlasterProcessor& p) : proc (p) {}
+    ~AutoMatchRunner() override { stopTimer(); }
+    void start();
+    void cancel();
+    bool isRunning() const { return running; }
+    juce::String getStatus() const { return status; }
+    int getStatusSerial() const { return statusSerial; } // changes whenever the status text does
+
+private:
+    void timerCallback() override;
+    void beginListening (bool allowExisting);
+    mb::AutoMatchSettings currentSettings (juce::String& clipParamId) const;
+    void setParam (const juce::String& id, float plainValue);
+    void setStatus (const juce::String& s) { status = s; ++statusSerial; }
+
+    MasterBlasterProcessor& proc;
+    mb::AutoMatchLogic logic;
+    bool running = false, verified = false;
+    double listenStartMs = 0.0, grSum = 0.0, grMax = 0.0;
+    int grCount = 0;
+    juce::String status;
+    int statusSerial = 0;
+    static constexpr double listenSeconds = 6.0;
+};
 
 class MasterBlasterProcessor : public juce::AudioProcessor, private juce::ValueTree::Listener
 {
@@ -103,6 +138,7 @@ public:
     } meters;
 
     void requestLoudnessReset() { resetLoudnessFlag.store (true); }
+    AutoMatchRunner autoMatch { *this };
     double getLatencyMs() const { return currentSampleRate > 0 ? 1000.0 * getLatencySamples() / currentSampleRate : 0.0; }
 
 private:

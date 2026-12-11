@@ -914,58 +914,18 @@ MeterPanel::MeterPanel (MasterBlasterProcessor& p) : proc (p), target (p.state, 
     reportButton.setTooltip ("Save a loudness report (text file): integrated loudness, true peak, LRA, PLR, maximums, target and chain. "
                              "Press Reset, play the whole song, then save.");
     reportButton.onClick = [this] { saveReport(); };
-    matchButton.setTooltip ("Play a representative (loud) section. Auto Match measures the integrated loudness, adjusts the limiter drive, "
-                            "and repeats until the output sits on the target. Click again to cancel.");
+    matchButton.setTooltip ("Play a representative (loud) section and press Auto Match. It measures, sets the limiter Drive to hit the target "
+                            "(usually in 2-4 passes of 6 s), lets the Clipper share the work if it's in the chain and the limiter is busy, "
+                            "then tells you how hard the limiter is working. Keeps running with the window closed; one Undo reverts it.");
     resetButton.setTooltip ("Reset the integrated loudness and true-peak max.");
     matchButton.setClickingTogglesState (false);
     matchButton.onClick = [this]
     {
-        matching = ! matching;
-        matchIteration = 0;
-        if (matching) { proc.requestLoudnessReset(); matchListenStart = Time::getMillisecondCounterHiRes(); status = "Listening..."; }
-        else status = "Auto Match cancelled";
-        matchButton.setToggleState (matching, dontSendNotification);
+        if (proc.autoMatch.isRunning()) proc.autoMatch.cancel();
+        else proc.autoMatch.start();
     };
     resetButton.onClick = [this] { proc.requestLoudnessReset(); status = "Integrated reset"; };
     startTimerHz (30);
-}
-
-void MeterPanel::stepAutoMatch()
-{
-    constexpr double listenMs = 6000.0;
-    const double elapsed = Time::getMillisecondCounterHiRes() - matchListenStart;
-    const float integrated = proc.meters.integrated.load();
-    if (elapsed < listenMs || integrated < -69.0f)
-    {
-        if (elapsed > 20000.0 && integrated < -69.0f) { matching = false; status = "Auto Match: no audio playing"; matchButton.setToggleState (false, dontSendNotification); }
-        else status = "Listening... " + String (jmax (0.0, (listenMs - elapsed) / 1000.0), 1) + " s  (pass " + String (matchIteration + 1) + ")";
-        return;
-    }
-    auto* drive = proc.state.getParameter ("limGain");
-    const auto range = proc.state.getParameterRange ("limGain");
-    const float current = range.convertFrom0to1 (drive->getValue());
-    const float goal = proc.state.getRawParameterValue ("targetLufs")->load();
-    const float err = goal - integrated;
-    if (std::abs (err) < 0.3f || matchIteration >= 5)
-    {
-        matching = false;
-        matchButton.setToggleState (false, dontSendNotification);
-        status = std::abs (err) < 0.3f ? "Matched: " + String (integrated, 1) + " LUFS (drive " + String (current, 1) + " dB)"
-                                       : "Stopped near target (" + String (integrated, 1) + " LUFS). Limiter is at its limit?";
-        return;
-    }
-    // A limiter gives back less than dB-for-dB once it is working hard, so overshoot the correction a little when raising.
-    const float step = err > 0.0f ? err * (1.0f + 0.15f * (float) matchIteration) : err;
-    const float next = jlimit (range.start, range.end, current + step);
-    proc.undoManager.beginNewTransaction();
-    drive->beginChangeGesture();
-    drive->setValueNotifyingHost (range.convertTo0to1 (next));
-    drive->endChangeGesture();
-    ++matchIteration;
-    proc.requestLoudnessReset();
-    matchListenStart = Time::getMillisecondCounterHiRes();
-    status = "Drive " + String (current, 1) + " -> " + String (next, 1) + " dB, re-measuring...";
-    if (next == range.end && err > 0.0f) { matching = false; matchButton.setToggleState (false, dontSendNotification); status = "Drive at maximum (24 dB)"; }
 }
 
 void MeterPanel::saveReport()
@@ -1000,7 +960,13 @@ void MeterPanel::timerCallback()
     d.match = m.matchGain.load();
     d.m = m.momentary.load(); d.s = m.shortTerm.load(); d.i = m.integrated.load();
     d.corr = m.correlation.load();
-    if (matching) stepAutoMatch();
+    matchButton.setToggleState (proc.autoMatch.isRunning(), dontSendNotification);
+    matchButton.setButtonText (proc.autoMatch.isRunning() ? "Stop Auto Match" : "Auto Match");
+    if (proc.autoMatch.getStatusSerial() != lastMatchSerial)
+    {
+        lastMatchSerial = proc.autoMatch.getStatusSerial();
+        if (proc.autoMatch.getStatus().isNotEmpty()) status = proc.autoMatch.getStatus();
+    }
     updateScope (256);
     repaint();
 }
@@ -1068,7 +1034,7 @@ void MeterPanel::paint (Graphics& g)
     area.removeFromTop (100); // target knob and buttons (positioned in resized)
     g.setColour (colours::dim);
     g.setFont (FontOptions (11.0f));
-    g.drawFittedText (status, area.removeFromTop (30), Justification::centredLeft, 2);
+    g.drawFittedText (status, area.removeFromTop (58), Justification::topLeft, 4);
 
     auto bar = [&] (const String& name, float value, float minV, float maxV, bool fromRight, Colour c)
     {
