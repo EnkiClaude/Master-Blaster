@@ -202,7 +202,6 @@ public:
 
 private:
     void timerCallback() override;
-    void stepAutoMatch();
 
     MasterBlasterProcessor& proc;
     Knob target;
@@ -218,10 +217,7 @@ private:
     void updateScope (int size);
     juce::String status;
 
-    // Auto Match: measure, adjust the limiter drive, repeat until on target.
-    bool matching = false;
-    int matchIteration = 0;
-    double matchListenStart = 0.0;
+    int lastMatchSerial = -1; // shows Auto Match's status when it changes
 };
 } // namespace mbgui
 

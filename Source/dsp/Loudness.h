@@ -201,11 +201,17 @@ public:
         const int bits = (m == tpdf24) ? 24 : 16;
         lsb = 1.0 / (double) (1 << (bits - 1));
     }
-    void reset() { err[0] = err[1] = 0.0; }
+    void reset() { err[0] = err[1] = 0.0; silentRun[0] = silentRun[1] = 0; }
 
     inline double process (double x, int ch) noexcept
     {
-        if (mode == off) return x;
+        // Digital silence stays silent: after ~50 ms of (near) zero input the dither
+        // switches off ("auto-blank"), so fades and gaps don't end in hiss.
+        // Tiny leftovers from filter tails are flushed to exact zero.
+        if (std::abs (x) < 1.0e-9) { if (silentRun[ch] < kBlankAfter) ++silentRun[ch]; }
+        else silentRun[ch] = 0;
+        if (silentRun[ch] >= kBlankAfter) { err[ch] = 0.0; return 0.0; }
+        if (mode == off) return std::abs (x) < 1.0e-20 ? 0.0 : x;
         const double tpdf = (rand01() - rand01()) * lsb;
         double v = x;
         if (mode == shaped16) v -= err[ch];
@@ -224,6 +230,8 @@ private:
     int mode = off;
     double lsb = 1.0 / 32768.0;
     double err[2] {};
+    static constexpr int kBlankAfter = 2400;
+    int silentRun[2] {};
     unsigned long long state = 0x9E3779B97F4A7C15ULL;
 };
 } // namespace mb

@@ -123,38 +123,76 @@ private:
 };
 } // namespace halfband
 
-// 4x oversampler for a single channel: a steep first stage and a cheap second
-// stage (the second only has to reject images above 1.5x the base rate).
-class Oversampler4x
+// Oversampler for a single channel: up to three half-band stages (2x, 4x, 8x).
+// The first stage is steep; each later stage only has to reject images further
+// from the audio band, so it is cheaper. The audit measured 4x as too little for
+// hard knees at 44.1/48 kHz: a clipper driven 6 dB over aliased at -49 dBc, and
+// 18 dB of tanh drive at -46 dBc, whatever the filter quality. At 8x these are
+// -62 and -89 dBc, and with ADAA on the clipper -95 dBc.
+//
+// What matters is the internal rate (about 350-400 kHz), so the factor drops as
+// the host sample rate rises: 8x at 44.1/48 kHz, 4x at 88.2/96 kHz, 2x at
+// 176.4/192 kHz. Quality stays the same and CPU stays flat. See factorFor().
+class Oversampler8x
 {
 public:
-    Oversampler4x()
+    Oversampler8x()
     {
         const auto c1 = halfband::design (16, 0.0255); // steep: passband edge ~20.9 kHz at 44.1 kHz
-        const auto c2 = halfband::design (4, 0.255);
-        up1.init (c1); down1.init (c1);
-        up2.init (c2); down2.init (c2);
+        const auto c2 = halfband::design (8, 0.10);
+        const auto c3 = halfband::design (4, 0.25);
+        up[0].init (c1); down[0].init (c1);
+        up[1].init (c2); down[1].init (c2);
+        up[2].init (c3); down[2].init (c3);
     }
-    void reset() { up1.reset(); up2.reset(); down1.reset(); down2.reset(); }
+    void reset() { for (auto& u : up) u.reset(); for (auto& d : down) d.reset(); }
 
-    // Upsamples x into four samples, applies fn to each, and downsamples the result.
+    // 1, 2 or 3 stages = 2x, 4x or 8x.
+    void setStages (int n) noexcept { stages = std::clamp (n, 1, 3); }
+    int getStages() const noexcept { return stages; }
+    static int stagesFor (double sampleRate) noexcept { return sampleRate <= 50000.0 ? 3 : (sampleRate <= 100000.0 ? 2 : 1); }
+
+    // Upsamples x, applies fn to each oversampled sample, and downsamples the result.
     template <typename Fn>
     inline double process (double x, Fn&& fn) noexcept
     {
-        double a, b;
-        up1.process (x, a, b);
-        double u[4];
-        up2.process (a, u[0], u[1]);
-        up2.process (b, u[2], u[3]);
-        for (double& v : u) v = fn (v);
-        const double d0 = down2.process (u[0], u[1]);
-        const double d1 = down2.process (u[2], u[3]);
-        return down1.process (d0, d1);
+        switch (stages)
+        {
+            case 1:  return run<1> (x, fn);
+            case 2:  return run<2> (x, fn);
+            default: return run<3> (x, fn);
+        }
     }
 
 private:
-    halfband::Up2x up1, up2;
-    halfband::Down2x down1, down2;
+    // Fully unrolled at compile time for each factor. The filters have memory, so
+    // samples go through them in time order (ping-pong buffers, never in place).
+    template <int N, typename Fn>
+    inline double run (double x, Fn& fn) noexcept
+    {
+        constexpr int total = 1 << N;
+        double a[total], b[total];
+        a[0] = x;
+        int count = 1;
+        for (int s = 0; s < N; ++s)
+        {
+            for (int i = 0; i < count; ++i) up[s].process (a[i], b[2 * i], b[2 * i + 1]);
+            count *= 2;
+            for (int i = 0; i < count; ++i) a[i] = b[i];
+        }
+        for (int i = 0; i < total; ++i) a[i] = fn (a[i]);
+        for (int s = N - 1; s >= 0; --s)
+        {
+            count /= 2;
+            for (int i = 0; i < count; ++i) b[i] = down[s].process (a[2 * i], a[2 * i + 1]);
+            for (int i = 0; i < count; ++i) a[i] = b[i];
+        }
+        return a[0];
+    }
+
+    halfband::Up2x up[3];
+    halfband::Down2x down[3];
+    int stages = 3;
 };
 
 // Eight-times windowed-sinc interpolator for estimating true (inter-sample)

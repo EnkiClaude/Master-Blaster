@@ -156,6 +156,36 @@ int main (int argc, char** argv)
         proc.setChainOrder (MasterBlasterProcessor::defaultChainOrder());
     }
 
+    // Auto Match end to end: real audio through the plugin, timer-driven passes, target -12 LUFS.
+    {
+        proc.setCurrentProgram (0);
+        setValue ("targetLufs", -12.0f);
+        proc.requestLoudnessReset();
+        feed (20);
+        proc.autoMatch.start();
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        while (proc.autoMatch.isRunning() && juce::Time::getMillisecondCounterHiRes() - t0 < 90000.0)
+        {
+            feed (8);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (15);
+        }
+        // Measure the result independently over 8 s of fresh audio.
+        proc.requestLoudnessReset();
+        feed (4);
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (20);
+        feed (750);
+        const float got = proc.meters.integrated.load();
+        std::printf ("       Auto Match status: %s\n", proc.autoMatch.getStatus().toRawUTF8());
+        check (! proc.autoMatch.isRunning() && proc.autoMatch.getStatus().contains ("On target") && std::abs (got + 12.0f) < 0.5f,
+               ("Auto Match lands on -12 LUFS with real audio (measured " + juce::String (got, 2) + ")").toRawUTF8());
+        proc.undoManager.beginNewTransaction();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
+        proc.undoManager.undo();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
+        check (std::abs (value ("limGain")) < 0.01f, "one Undo reverts Auto Match's drive change");
+        proc.setCurrentProgram (0);
+    }
+
     juce::MemoryBlock mb;
     proc.getStateInformation (mb);
     MasterBlasterProcessor proc2;

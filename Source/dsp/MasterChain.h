@@ -5,7 +5,7 @@
 //  in gain -> EQ (low cut + 4 matched bands; stereo / mid / side) -> match EQ (10 bands)
 //  -> stereo (width, mono bass)
 //  -> 3-band compressor (stereo / mid / side) -> 2-band dynamic EQ -> glue compressor
-//  -> saturator (4x oversampled) -> drive -> soft clipper (4x oversampled) -> true-peak limiter
+//  -> saturator (8x oversampled) -> drive -> soft clipper (8x oversampled) -> true-peak limiter
 //  -> compare (level-matched bypass / delta) -> monitor (mono / side) -> dither
 //
 // The eight effects (EQ ... Clipper) run in a user-defined order, and each one
@@ -48,6 +48,7 @@ struct ChainParams
     int orderCount = kNumModules;
     int listen = -1;          // slot to solo ("hear only what this effect changes"), or -1
     bool liveMode = false;    // lowest latency: sample-peak limiter at 0.5 ms, no oversampling
+    bool dcFilter = true;     // 3 Hz DC removal before the drive
 
     double inputGainDb = 0.0;
 
@@ -128,6 +129,10 @@ public:
     void prepare (double sr)
     {
         fs = sr;
+        // Oversampling factor for this rate (8x / 4x / 2x) and its measured delay.
+        osStages = Oversampler8x::stagesFor (sr);
+        for (auto* set : { &os, &clipOs }) for (auto& o : *set) o.setStages (osStages);
+        satLatency = measureOversamplerDelay (osStages, sr);
         if (second) second->prepare (sr);
         for (auto& s : smooth) s.prepare (sr / kChunk, 20.0);
         for (auto& set : bandComp) for (auto& c : set) c.prepare (sr);
@@ -144,6 +149,7 @@ public:
         for (auto& d : listenDelay) d.prepare (satLatency + 1);
         applyOsLatency();
         for (auto& d : dc) d.setup (2.0, sr);
+        for (auto& d : dcFilter) d.setup (3.0, sr);
         const int maxLatency = 4 * satLatency + TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr) + 4;
         for (auto& d : dryDelay) { d.prepare (maxLatency); d.setDelay (getLatencySamples()); }
         setupKWeighting (sr);
@@ -180,6 +186,8 @@ public:
         for (auto& o : clipOs) o.reset();
         for (auto& d : dc) d.reset();
         for (auto& d : dryDelay) d.reset();
+        for (auto& d : dcFilter) d.reset();
+        adaaPrev = {}; adaaPrevF = {};
         for (auto& k : kw) k.reset();
         limiter.reset();
         dither.reset();
@@ -261,11 +269,24 @@ public:
             for (int i = start; i < start + len; ++i)
             {
                 double l = L[i], r = R[i];
+                // A corrupt (NaN/Inf) sample from the host would poison every filter
+                // state for good; treat it as silence instead.
+                if (! std::isfinite (l)) l = 0.0;
+                if (! std::isfinite (r)) r = 0.0;
                 inPeak = std::max (inPeak, std::max (std::abs (l), std::abs (r)));
                 processSample (l, r);
                 L[i] = l; R[i] = r;
                 outPeak = std::max (outPeak, std::max (std::abs (l), std::abs (r)));
             }
+        }
+        // Safety net: if anything inside still blew up, start clean and output silence.
+        bool finite = true;
+        for (int i = 0; i < n; ++i) finite &= std::isfinite (L[i]) && std::isfinite (R[i]);
+        if (! finite)
+        {
+            reset();
+            updateCoefficients (true);
+            for (int i = 0; i < n; ++i) L[i] = R[i] = 0.0;
         }
         meters.inPeakDb = gainToDb (inPeak);
         meters.outPeakDb = gainToDb (outPeak);
@@ -326,7 +347,7 @@ private:
         kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kWetClip,
         kWetEq, kWetLowCut, kWetStereo, kWetMono, kWetMb, kWetDyn, kWetComp, kWetSat, kWetAutoMakeup,
         kEqSt, kEqMid, kEqSide, kMbSt, kMbMid, kMbSide, kCmpOff, kCmpByp, kCmpDelta, kMonSt, kMonMono, kMonSide,
-        kWetMatch, kListen, kMatch0, kNumSmooth = kMatch0 + MatchEq::kBands
+        kWetMatch, kListen, kWetDc, kMatch0, kNumSmooth = kMatch0 + MatchEq::kBands
     };
 
     inline double v (int i) const noexcept { return smooth[(size_t) i].value(); }
@@ -353,6 +374,7 @@ private:
             oneHot (p.monitor, 0), oneHot (p.monitor, 1), oneHot (p.monitor, 2),
             on (modMatch, p.matchOn),
             (p.listen >= 0 && slotActive (p.listen)) ? 1.0 : 0.0,
+            p.dcFilter ? 1.0 : 0.0,
             p.matchGainsDb[0] * p.matchAmount, p.matchGainsDb[1] * p.matchAmount, p.matchGainsDb[2] * p.matchAmount,
             p.matchGainsDb[3] * p.matchAmount, p.matchGainsDb[4] * p.matchAmount, p.matchGainsDb[5] * p.matchAmount,
             p.matchGainsDb[6] * p.matchAmount, p.matchGainsDb[7] * p.matchAmount, p.matchGainsDb[8] * p.matchAmount,
@@ -450,7 +472,7 @@ private:
         upd (act.dyn, live (kWetDyn), [this] { for (auto& b : dynBand) b.reset(); for (auto& c : dynComp) c.reset(); });
         upd (act.glue, live (kWetComp), [this] { glue.reset(); for (auto& f : scHpf) f.reset(); autoMakeupDb = 0.0; });
         upd (act.sat, live (kWetSat), [this] { for (auto& o : os) o.reset(); for (auto& d : dc) d.reset(); });
-        upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); });
+        upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); adaaPrev = {}; adaaPrevF = {}; });
     }
 
     struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, mbLR = false, mbM = false, mbS = false,
@@ -689,7 +711,7 @@ private:
 
     inline void mod_sat (double& l, double& r) noexcept
     {
-        // Saturator: 4x oversampled. A matching delay keeps the dry path aligned,
+        // Saturator: 8x oversampled. A matching delay keeps the dry path aligned,
         // so latency stays constant.
         {
             const double bl = satBypassDelay[0].process (l), br = satBypassDelay[1].process (r);
@@ -710,7 +732,8 @@ private:
 
     inline void mod_clip (double& l, double& r) noexcept
     {
-        // Soft clipper, 4x oversampled: shaves the sharpest peaks so the limiter
+        // Soft clipper, 8x oversampled with first-order ADAA (antiderivative
+        // anti-aliasing): shaves the sharpest peaks so the limiter
         // has less to do ("clip then limit"). It is louder for the same amount of
         // audible limiting, because a few samples of clipping are less audible than
         // limiter gain-pumping. The threshold is relative to the limiter ceiling;
@@ -727,16 +750,47 @@ private:
                 const double k0 = t * (1.0 - 0.5 * v (kClipSoft));
                 const double span = std::max (t - k0, 1.0e-9);
                 double red = 1.0;
-                auto clipper = [t, k0, span, &red] (double x)
+                const bool hard = t - k0 < 1.0e-6;
+                // The clipping curve f and its antiderivative F (even, so F(x) = G(|x|)).
+                auto curve = [t, k0, span, hard] (double x)
                 {
                     const double a = std::abs (x);
                     if (a <= k0) return x;
-                    const double y = (t > k0) ? k0 + span * std::tanh ((a - k0) / span) : t;
-                    red = std::max (red, a / y);
+                    const double y = hard ? t : k0 + span * std::tanh ((a - k0) / span);
                     return x < 0.0 ? -y : y;
                 };
-                const double cl = currentLive ? clipper (l) : clipOs[0].process (l, clipper);
-                const double cr = currentLive ? clipper (r) : clipOs[1].process (r, clipper);
+                auto antideriv = [k0, span, hard, t] (double x)
+                {
+                    const double a = std::abs (x);
+                    if (a <= k0) return 0.5 * a * a;
+                    const double base = 0.5 * k0 * k0;
+                    if (hard) return base + t * (a - k0);
+                    const double u = (a - k0) / span; // log cosh(u), overflow-safe
+                    return base + k0 * (a - k0) + span * span * (u + std::log1p (std::exp (-2.0 * u)) - 0.69314718055994531);
+                };
+                auto clipperFor = [&] (double& prev, double& prevF)
+                {
+                    return [&] (double x)
+                    {
+                        const double a = std::abs (x);
+                        // ADAA-1: y = (F(x) - F(prev)) / (x - prev), the curve's average over
+                        // the step. F(prev) is kept from the previous sample, so each sample
+                        // evaluates the antiderivative once.
+                        const double fx = antideriv (x);
+                        const double d = x - prev;
+                        double y;
+                        if (std::abs (d) < 1.0e-6 * (1.0 + a)) y = curve (0.5 * (x + prev));
+                        else y = (fx - prevF) / d;
+                        prev = x; prevF = fx;
+                        if (a > k0) red = std::max (red, a / std::max (std::abs (y), 1.0e-12));
+                        return y;
+                    };
+                };
+                auto clipL = clipperFor (adaaPrev[0], adaaPrevF[0]);
+                auto clipR = clipperFor (adaaPrev[1], adaaPrevF[1]);
+                const double cl = currentLive ? curve (l) : clipOs[0].process (l, clipL);
+                const double cr = currentLive ? curve (r) : clipOs[1].process (r, clipR);
+                if (currentLive) { red = std::max ({ red, std::abs (l) / std::max (std::abs (cl), 1e-12), std::abs (r) / std::max (std::abs (cr), 1e-12) }); }
                 clipRedMax = std::max (clipRedMax, red);
                 const double wet = v (kWetClip);
                 l = mix (bl, cl, wet); r = mix (br, cr, wet);
@@ -800,6 +854,16 @@ private:
                     auto& d = (m == modSat) ? c->satBypassDelay : c->clipBypassDelay;
                     l = d[0].process (l); r = d[1].process (r);
                 }
+        }
+
+        // DC filter: removes any DC offset (which wastes limiter headroom) before the drive.
+        {
+            const double w = v (kWetDc);
+            if (w > 0.0)
+            {
+                const double dl = dcFilter[0].process (l), dr = dcFilter[1].process (r);
+                l = mix (l, dl, w); r = mix (r, dr, w);
+            }
         }
 
         // Order changes: the duck sits here, before the drive and limiter, so the
@@ -913,10 +977,11 @@ private:
     static inline double dbToGainFast (double db) noexcept { return std::exp (db * 0.11512925464970229); }
 
     // Measures the oversampler's phase delay at 1 kHz (48 kHz reference) and rounds it to whole samples.
-    static int measureOversamplerDelay()
+    static int measureOversamplerDelay (int stages = 3, double sampleRate = 48000.0)
     {
-        Oversampler4x o;
-        const double f = 1000.0 / 48000.0;
+        Oversampler8x o;
+        o.setStages (stages);
+        const double f = 1000.0 / sampleRate;
         double sc = 0.0, ss = 0.0;
         const int N = 48000;
         for (int i = 0; i < N; ++i)
@@ -948,13 +1013,16 @@ private:
     std::array<double, 2> dynFloor { 0.5, 0.5 };
     Compressor glue;
     std::array<Svf, 2> scHpf;
-    std::array<Oversampler4x, 2> os;
+    std::array<Oversampler8x, 2> os;
+    int osStages = 3;
     std::array<DelayLine, 2> satBypassDelay;
     std::array<DcBlocker, 2> dc;
-    std::array<Oversampler4x, 2> clipOs;
+    std::array<Oversampler8x, 2> clipOs;
     std::array<DelayLine, 2> clipBypassDelay;
     double clipRedMax = 1.0;
     std::array<DelayLine, 2> listenDelay;
+    std::array<double, 2> adaaPrev {}, adaaPrevF {};  // previous oversampled clipper input and F(input) (ADAA state)
+    std::array<DcBlocker, 2> dcFilter;   // optional DC removal before the drive
     double listenL = 0.0, listenR = 0.0;
     int satLatency = 0;
     TruePeakLimiter limiter;
