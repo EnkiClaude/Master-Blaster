@@ -1,0 +1,182 @@
+# Master Blaster quality audit (v1.5.1)
+
+This audit has two parts:
+
+* **First-principles measurements** of the DSP engine, run with `tools/audit/audit.cpp`, plus `ffmpeg` encodes for the codec test.
+* **Research into leading commercial plugins** (limiters, mastering suites, clippers, saturators and meters), carried out by three parallel research agents.
+
+> **Caveat on the research:** the agents' network access couldn't open vendor pages directly, so their findings come from search-result summaries of the cited manuals, reviews and forums. Third-party numbers quoted below are unverified unless marked as measured here. Statements marked *(inference)* are reasoning, not documented fact.
+
+---
+
+## 1. Scorecard
+
+| Area | Measured | Verdict |
+|---|---|---|
+| Limiter, mid/high frequencies | THD −145 dB at 1 kHz with 3–10 dB of GR | **Excellent** |
+| Limiter, low frequencies | THD 0.23–0.38 % at 40 Hz with Auto Release; **1.8 %** at 80 ms fixed release | Good with Auto Release; weak without it |
+| Limiter IMD (SMPTE 60 Hz + 7 kHz) | 0.14 % (3 dB GR) to 0.26 % (10 dB GR) | Good |
+| True-peak control, sample domain | Output TP −1.06 dBTP for a −1 dBTP ceiling; +30 dBFS input → −1.46 dBFS peak | **Excellent** |
+| True peak after lossy encoding | −1.0 dBTP master → AAC 256k −0.7, MP3 320k −0.8, Opus 160k −0.3, **AAC 128k +0.1 dBTP** | Industry-typical, but a −1 dBTP ceiling isn't enough for loud masters |
+| Saturator aliasing (44.1 kHz, 10 kHz tone) | −99 dBc at 12 dB drive; **−46 dBc at 18 dB** | Clean when gentle; poor when driven |
+| Clipper aliasing (6 dB over, 10 kHz) | **−50 to −55 dBc** (hard and 50 % soft) | Below par (target ≤ −80 dBc) |
+| Default chain response | Flat ±0.02 dB from 50 Hz to 20 kHz; −0.9 dB at 30 Hz, −8.8 dB at 20 Hz (25 Hz low cut); extra group delay 9 ms at 50 Hz, 20 ms at 30 Hz | As designed; low-end phase shift is worth noting |
+| Robustness to NaN/Inf input | **Output stays NaN for good after one bad sample** | **Bug** |
+| Real-time safety | 0 heap allocations while processing, including reorder and Live switch | **Excellent** |
+| Silence / denormals | No CPU rise on silence; residual ≈ −580 dBFS (not exactly 0) | Fine (cosmetic only) |
+| Fast EQ automation | Modulation products −65 dBFS above 3 kHz with an extreme ±12 dB at 4 Hz sweep | Acceptable; could improve |
+| Dither on digital silence | 16-bit TPDF gives −90 dBFS hiss in silence | Normal for TPDF; competitors offer auto-blanking |
+| CPU (everything on) | 8.3 % at 44.1 kHz, 8.7 % at 48 kHz, 17 % at 96 kHz, **34 % at 192 kHz** (one core) | Fine up to 96 kHz; heavy at 192 kHz |
+| Loudness / true-peak metering | BS.1770-4 within 0.03 LU; LRA exact on the Tech 3342 cases; TP detector < 0.05 dB error | **Excellent** |
+
+---
+
+## 2. Findings, highest priority first
+
+### P0: NaN/Inf input poisons the engine (bug)
+**Measured:** a single NaN or Inf sample (some hosts or upstream plugins produce these after a crash or a divide-by-zero) leaves every filter and envelope state NaN, so the output stays silent or broken until the plugin is reloaded.
+**Fix (S):**
+* Sanitise input samples (non-finite → 0) at the top of `MasterChain::process`.
+* As a safety net, if any output sample of a block is non-finite, `reset()` the chain and output silence for that block.
+* Add a regression test, extending the existing robustness check in `tools/audit`.
+
+### P1: Aliasing in the saturator and clipper under heavy drive
+**Measured** (44.1 kHz, worst inharmonic component, 20 Hz–20 kHz):
+
+| Configuration | Hard clip, 6 dB over | tanh, 18 dB drive |
+|---|---|---|
+| Current 4x (IIR 16 + 4 coefficients) | −49 dBc | −46 dBc |
+| 4x with stronger 2nd-stage filter | −49 dBc | −46 dBc (no change) |
+| 8x | −62 dBc | **−89 dBc** |
+| 16x | −68 dBc | −99 dBc |
+| 4x + first-order ADAA | −80 dBc | — |
+| **8x + first-order ADAA** | **−95 dBc** | — |
+
+**Cause:** the oversampling filters are fine. 4x simply leaves too little room for the harmonics of a hard knee, which fold back from above the 4x Nyquist.
+
+**Industry practice:**
+* Leading clippers offer 8x–32x oversampling, often with a linear-phase option: StandardCLIP, KClip 3, Saturn 2, Venn Free Clip.
+* Saturn 2 uses 8x as "Good" and 32x as "Superb".
+* ADAA (antiderivative anti-aliasing) is the modern low-CPU complement to oversampling (CCRMA notebook; DAFx 2023).
+
+**Fix (M):**
+* Move the saturator and clipper to 8x: three half-band stages.
+* Add first-order ADAA to the clipper knee. The antiderivatives are closed-form: hard clip is piecewise quadratic; the tanh knee integrates to `log cosh`.
+* Keep 1x for Live mode.
+* Cost: about 2x CPU in those two stages only, plus about 3–4 more samples of latency (still around 3 ms in total).
+* Optional extras: a "HQ" linear-phase FIR oversampling mode with more latency, and automatically higher oversampling for offline rendering, as Voxengo Elephant does.
+
+### P1: Codec overshoot and streaming headroom
+**Measured:** the loud test master (10 dB of drive, −1.0 dBTP) rose by 0.3–1.1 dB after encoding, reaching **+0.1 dBTP** after AAC 128k.
+
+**Research:**
+* Spotify recommends **−2 dBTP for masters louder than −14 LUFS**.
+* AES TD1004/TD1008 note that overshoot grows as bitrate falls.
+* iZotope documents a 1.7 dB rise after MP3 encoding.
+* NUGEN MasterCheck, ADPTR Streamliner and Ozone Codec Preview exist for this reason.
+
+**Fix:**
+* (S) In Auto Match's verdict and on the Ceiling control, warn when the master is louder than −14 LUFS with a ceiling above −2 dBTP. Add a "Streaming (loud)" ceiling preset of −2 dBTP.
+* (S) A platform normalisation preview: play back at the gain Spotify (−14), Apple (−16) or YouTube (−14) would apply, so you hear how much loudness actually survives.
+* (L) A real codec preview: an Opus round trip (BSD licence) on a worker thread, showing the decoded true peak plus an "artifacts" solo. AAC needs licensing care.
+
+### P2: Limiter refinements (from the limiter research)
+
+1. **Two-stage release (M).** Pro-L 2 has a fast transient stage plus a slower stage that follows average level. Weiss DS1 combines peak with RMS "average" and adds a release delay. DMG Limitless uses a transient limiter plus a lookahead dynamics limiter. Our Auto Release lowers LF THD from 1.8 % to 0.25 %. A true dual-envelope design (gain = min(fast, slow) with an RMS average path and an optional release hold) should do better on dense material and is the documented industry approach.
+2. **Channel link controls (S).** Pro-L 2 and Ozone link transients and release separately. Unlinked transients allow more loudness when a peak is only in one channel. Currently we always link fully.
+3. **Styles (S).** Presets that move lookahead, attack shape, release and link together ("Transparent / Punchy / Dense / Safe"), as Pro-L 2's 8 styles do.
+4. **Multiband limiting (L).** Ozone IRC IV, Elevate (26 bands) and Limitless (up to 6 bands) limit only the bands causing a peak, which reduces bass-driven IMD and HF ducking. Approach: 2–4 bands into a final wideband true-peak stage.
+5. **Transient emphasis (M).** Ozone and Elevate restore punch before limiting: drive a boost from the difference between fast and slow envelopes.
+6. **DC filter option (S).** Pro-L 2 has a DC offset filter. An offset in the input wastes headroom.
+
+### P2: Dynamics and stereo (from the suites research)
+
+1. **Per-band stereo width (M).** Ozone Imager has up to 4 bands of width: narrow lows, widen highs. Reuse the LR4 splitter on the side channel only, so mono content is untouched. Add a per-band correlation readout; a low-band correlation meter catches bass mono problems.
+2. **Kotelnikov-style glue detector (S–M).** Separate peak and RMS paths where the larger reduction wins, an adaptive peak release and a stretchable RMS release, for "very stable stereo image". We already run a dual envelope, so this mostly means exposing it properly.
+3. **Dynamic EQ upgrades (M).**
+   * A sidechain filter separate from the processing filter, as in Weiss DS1.
+   * Optional lookahead.
+   * Dynamic shelves.
+   * A stereo/M/S choice per band.
+   * Pro-Q 4-style adjustable time constants.
+4. **Multiband phase options (M–L).** Pro-MB's "Dynamic Phase" filters dynamically and stays phase-flat when idle; it also offers linear and minimum phase. Kirchhoff-EQ offers a "Mixed" mode. Our LR4 crossovers are minimum phase.
+5. **Genre and platform targets for Auto Match / Match EQ (M).** Ozone Master Assistant blends 10 genre curves, uses up to 6 bells and offers LUFS presets of −14/−12/−11. smart:limit has 24 genre profiles plus a live quality check against a dynamic-range window. We already have the ridge fit; it only needs target curves and a PLR/LRA "safe zone".
+6. **Auto-solo while dragging (S).** bx_digital solos a band while its knob is being dragged; Listen already does the hard part.
+
+### P3: Smaller improvements
+
+* **CPU at high sample rates (S):** lower the oversampling factor as the sample rate rises (4x at 44.1/48k → 2x at 96k → 1x at 192k) and the true-peak detector factor likewise. 192 kHz currently costs 34 % of a core.
+* **Low-end phase (S):** the default 24 dB/oct low cut at 25 Hz plus the mono-bass allpass add 9–20 ms of group delay below 50 Hz. Consider a 12 dB/oct option or a 20 Hz default, and linear-phase options later.
+* **Dither (S):**
+  * auto-blank in digital silence (Voxengo Elephant does this),
+  * higher-order psychoacoustic noise shaping (9-tap F-weighted), which Sonnox and Elephant offer.
+* **Meters (S):**
+  * PSR (short-term loudness vs. sample peak, as MeterPlugs Dynameter uses),
+  * a minimum-PSR marker,
+  * crest factor,
+  * a short-term-max marker on the history graph.
+* **EQ automation (S):** interpolate coefficients every 8 samples instead of 32, or use an SVF-topology bell for the dynamic paths, to bring the −65 dBFS modulation products down.
+* **Clipper character (S–M):** a curve selector (hard, cubic, quintic, tanh, atan) and an asymmetry/bias control, as Venn Free Clip, Newfangled Saturate and Boz Little Clipper offer.
+
+---
+
+## 3. Where Master Blaster already matches or beats the reference plugins
+
+* **Sample-domain true-peak control:** the 16x detector with parabolic refinement measures < 0.05 dB error.
+  * LoudMax's developer quotes up to 0.2 dB overshoot.
+  * Pro-L 2 documents about 0.1 dB at 4x with 0.1 ms lookahead.
+* **Limiter mid/high-frequency cleanliness:** −145 dB THD at 1 kHz. IMD stays below 0.3 % even at 10 dB GR.
+* **Metering accuracy:** BS.1770-4 LUFS, Tech 3342 LRA, true-peak max, PLR, the history graph and the report are on par with Youlean and Insight-class meters.
+* **Workflow features the leaders are known for, already present:**
+  * level-matched bypass and Delta,
+  * per-effect Listen,
+  * reference overlay with Match EQ,
+  * A–D snapshots and undo,
+  * a reorderable chain with duplicates; TDR Limiter 6 GE is the only reference with a reorderable chain,
+  * Live mode at 0.5 ms,
+  * an Auto Match verdict.
+* **Engineering hygiene:**
+  * no audio-thread allocations,
+  * click-free switching and reordering,
+  * bit-exact bypass,
+  * constant latency,
+  * a decramped (Vicanek-matched) EQ, a feature Kirchhoff-EQ markets.
+
+---
+
+## 4. Suggested roadmap
+
+| Step | Items | Effort |
+|---|---|---|
+| **v1.5.2 (fixes)** | NaN/Inf guard (P0); codec-headroom warnings and a −2 dBTP preset; dither auto-blank; DC filter | S |
+| **v1.6 (cleaner drive)** | 8x oversampling + ADAA in the clipper and saturator; sample-rate-adaptive oversampling; clipper curves/asymmetry | M |
+| **v1.7 (limiter)** | Two-stage release with RMS path; channel-link controls; styles; transient emphasis | M |
+| **v1.8 (stereo & dynamics)** | Per-band width with correlation; Kotelnikov-style glue; dynamic EQ sidechain filter and M/S per band | M |
+| **Later** | Multiband limiting; platform normalisation preview; Opus codec preview; linear-phase/HQ modes; genre targets | L |
+
+---
+
+## 5. Method
+
+* **Measurements:** `tools/audit/audit.cpp` uses Blackman-Harris FFT analysis at 44.1/48 kHz. It checks:
+  * harmonic and inharmonic components,
+  * THD (harmonics 2–10),
+  * SMPTE IMD (sidebands ±1–4 × 60 Hz around 7 kHz),
+  * impulse response and group delay of the default chain,
+  * NaN/Inf injection,
+  * extreme level,
+  * silence and denormal timing,
+  * a global `operator new` counter around `process()`,
+  * CPU per sample rate.
+
+  Codec test: 20 s of band-limited noise plus a kick, driven 10 dB into −1 dBTP at 44.1 kHz, encoded and decoded with `ffmpeg` (aac, libmp3lame, libopus) and measured with the `ebur128` true-peak meter. All measurement numbers above come from this harness.
+* **Research:** three agents each covered one area: limiters/maximizers; mastering suites, EQ and dynamics; clippers, saturation, metering and test method. Their full source lists cover FabFilter, iZotope, Sonnox, Weiss/Softube, DMG, Eventide/Newfangled, Voxengo, TDR, Kirchhoff, Sonible, Brainworx, SIR, Kazrog, Venn, Boz, NUGEN, ADPTR, MeterPlugs, Youlean and TBProAudio documentation, plus Sound On Sound, KVR and Gearspace. Key references:
+  * FabFilter Pro-L 2 manual and help (true peak, oversampling, styles): fabfilter.com/help/pro-l
+  * FabFilter Pro-MB / Pro-Q processing modes: fabfilter.com/help/pro-mb/using/processingmode, fabfilter.com/help/pro-q/using/processingmode
+  * iZotope Ozone Maximizer, Imager, Master Assistant and Codec Preview documentation (izotopedownloads docs), and izotope.com/en/learn/true-peak-limiter
+  * TDR Kotelnikov manual: docs.tokyodawn.net/kotelnikov-manual/
+  * Weiss DS1-MK3 manual: softube.com/manuals/weiss-ds1-mk3
+  * DMG Limitless: dmgaudio.com/products_limitless.php
+  * Spotify loudness normalisation: support.spotify.com/artists/article/loudness-normalization/
+  * ADAA: ccrma.stanford.edu/~jatin/Notebooks/adaa.html; DAFx 2023 paper 61
+  * Clipper aliasing comparisons: lukaswojcik.com (clipper vs limiter, aliasing, encoding), gazillionindustries.com/oversampling/
