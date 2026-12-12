@@ -455,6 +455,10 @@ juce::String MasterBlasterProcessor::loudnessReport() const
       << "Peak to loudness (PLR):" << (integrated > -69.0f && tp > -100.0f ? juce::String (tp - integrated, 1) + " dB" : juce::String ("--")) << "\n\n"
       << "Ceiling:               " << juce::String (val ("limCeiling"), 1) << " dBTP"
       << (val ("liveMode") > 0.5f ? "  (Live mode was on: sample-peak limiting)" : "") << "\n"
+      << (integrated > -14.0f && val ("limCeiling") > -1.95f
+              ? juce::String ("Note:                  louder than -14 LUFS with a ceiling above -2 dBTP: lossy streaming\n"
+                              "                       encoders can push peaks ~1 dB higher; -2 dBTP is recommended.\n")
+              : juce::String())
       << "Effects chain:         " << (order.isEmpty() ? juce::String ("(none)") : order.joinIntoString (" > ")) << " > Drive > Limiter\n"
       << "\nMeasured to ITU-R BS.1770-4 / EBU R128 (LRA: EBU Tech 3342). Play the whole song from the start after\n"
       << "pressing Reset for a complete integrated / LRA / true-peak reading.\n";
@@ -547,6 +551,7 @@ mb::AutoMatchSettings AutoMatchRunner::currentSettings (juce::String& clipParamI
     auto val = [&st] (const juce::String& id) { return (double) st.getRawParameterValue (id)->load(); };
     mb::AutoMatchSettings s;
     s.targetLufs = val ("targetLufs");
+    s.ceilingDb = val ("limCeiling");
     s.drive = val ("limGain");
     const auto range = st.getParameterRange ("limGain");
     s.driveMin = range.start; s.driveMax = range.end;

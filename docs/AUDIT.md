@@ -1,5 +1,7 @@
 # Master Blaster quality audit (v1.5.1)
 
+> **Update:** v1.6.0 fixes the P0 bug and both P1 items. See [Status after v1.6](#status-after-v16) at the end. The scorecard and findings below describe v1.5.1 as audited.
+
 This audit has two parts:
 
 * **First-principles measurements** of the DSP engine, run with `tools/audit/audit.cpp`, plus `ffmpeg` encodes for the codec test.
@@ -180,3 +182,50 @@ This audit has two parts:
   * Spotify loudness normalisation: support.spotify.com/artists/article/loudness-normalization/
   * ADAA: ccrma.stanford.edu/~jatin/Notebooks/adaa.html; DAFx 2023 paper 61
   * Clipper aliasing comparisons: lukaswojcik.com (clipper vs limiter, aliasing, encoding), gazillionindustries.com/oversampling/
+
+---
+
+## Status after v1.6
+
+These were measured with the same harness (`tools/audit/audit.cpp`) after the v1.5.2 + v1.6 work.
+
+| Finding | v1.5.1 | v1.6.0 |
+|---|---|---|
+| NaN/Inf input (P0) | Output stuck at NaN for good | Bad input samples are replaced with silence. If the output ever goes non-finite, the engine resets itself. Recovers within **3 blocks** |
+| Saturator aliasing, 18 dB drive, 10 kHz at 44.1 kHz (P1) | −46 dBc | **−88.9 dBc** |
+| Saturator aliasing, 12 dB drive | −99 dBc | −95 to −99 dBc |
+| Hard clipper aliasing, 6 dB over (P1) | −50 to −55 dBc | **−94.5 to −95.1 dBc** |
+| Soft clipper aliasing, 6 dB over (P1) | −50 to −55 dBc | **−98.8 dBc** (96 kHz: −96 dBc in the unit tests) |
+| Codec headroom (P1) | No guidance | Meter, Auto Match and the loudness report all suggest a −2 dBTP ceiling once a master is louder than −14 LUFS. Loud presets use −2 dBTP. New *Loud Streaming −10 (−2 dBTP)* preset |
+| Lossy true peak, −2 dBTP master | n/a | AAC 128k −0.9, AAC 256k −1.8, MP3 128k −1.6, Opus 160k −1.4 dBTP (all under −1 dBTP) |
+| Dither in digital silence | −90 dBFS TPDF hiss | **Exactly 0** after 50 ms of silence (auto-blank) |
+| Silence residual | ≈ −580 dBFS | **Exactly 0** |
+| DC offset | Passed through | New **DC Filter** (3 Hz, on by default, global) |
+| Limiter THD/IMD | (see scorecard) | Unchanged |
+| Real-time safety | 0 allocations | 0 allocations |
+| Bypassed chain | Bit-exact | Bit-exact |
+
+**How the cleaner drive works.**
+
+* The saturator and clipper now run at about 350–400 kHz internally, whatever the session rate:
+  * 8x at 44.1/48 kHz,
+  * 4x at 88.2/96 kHz,
+  * 2x at 176.4/192 kHz.
+* They use three cascaded polyphase-IIR half-band stages.
+* The clipper also uses first-order antiderivative anti-aliasing (ADAA), with an overflow-safe log-cosh antiderivative for the soft knee.
+* Live mode still runs both at 1x for the lowest latency, so it aliases as before. Turn Live off before exporting, as the guide says.
+
+**What it costs.** Everything on, one core:
+
+| Sample rate | v1.5.1 | v1.6.0 |
+|---|---|---|
+| 44.1 kHz | 8.3 % | 12.7 % |
+| 48 kHz | 8.7 % | 13.8 % |
+| 96 kHz | 17 % | 21.6 % |
+| 192 kHz | 34 % | 33.1 % |
+
+* The extra cost is almost all in the 8x filtering. `tanh` and ADAA add little.
+* The saturator and clipper are off by default, so default-chain CPU barely changes.
+* Latency at 48 kHz goes from 147 to 151 samples (3.15 ms) and is reported to the host as before.
+
+**Still open:** the P2/P3 items and the v1.7+ roadmap above (limiter release styles, channel link, per-band width, and so on).

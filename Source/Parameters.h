@@ -57,7 +57,7 @@ inline float parseValue (const juce::String& text)
 inline bool isGlobalParam (const juce::String& id)
 {
     static const juce::StringArray globals { "inGain", "limOn", "limGain", "limCeiling", "limRelease", "lookahead",
-                                             "autoRelease", "truePeak", "dither", "targetLufs", "liveMode" };
+                                             "autoRelease", "truePeak", "dither", "targetLufs", "liveMode", "dcFilter" };
     return globals.contains (id) || id.startsWith ("match");
 }
 inline juce::String paramIdForCopy (const juce::String& id, int copy)
@@ -184,6 +184,7 @@ inline APVTS::ParameterLayout createLayout()
 
     fl ("targetLufs", "Target Loudness", { -24.0f, -5.0f, 0.1f }, -14.0f, "LUFS");
     bo ("liveMode", "Live Mode", false);
+    bo ("dcFilter", "DC Filter", true);
     }
     return layout;
 }
@@ -237,7 +238,7 @@ public:
         clipOn = r ("clipOn"); clipLevel = r ("clipLevel"); clipSoft = r ("clipSoft");
         limOn = r ("limOn"); limGain = r ("limGain"); limCeiling = r ("limCeiling"); limRelease = r ("limRelease");
         lookahead = r ("lookahead"); autoRelease = r ("autoRelease"); truePeak = r ("truePeak"); dither = r ("dither");
-        liveMode = r ("liveMode");
+        liveMode = r ("liveMode"); dcFilter = r ("dcFilter");
     }
 
     void read (mb::ChainParams& p) const noexcept
@@ -280,6 +281,7 @@ public:
         p.autoRelease = b (autoRelease); p.truePeak = b (truePeak);
         p.dither = juce::jlimit (0, 3, (int) std::lround (g (dither)));
         p.liveMode = b (liveMode);
+        p.dcFilter = b (dcFilter);
     }
 
 private:
@@ -289,7 +291,7 @@ private:
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
-    P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode;
+    P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode, dcFilter;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
     std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {};
@@ -333,7 +335,8 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "clipLevel", "Clip threshold relative to the limiter ceiling. 0 dB clips right at the ceiling; lower values clip harder." },
         { "clipSoft", "Knee width. 0 % is a hard clip (brightest), 100 % is the gentlest curve." },
         { "limOn", "Limiter on/off." }, { "limGain", "Drives the mix into the limiter. This is your loudness control." },
-        { "limCeiling", "Maximum true-peak output level. -1 dBTP is the streaming recommendation." },
+        { "limCeiling", "Maximum true-peak output level. -1 dBTP for masters around -14 LUFS; -2 dBTP if the master is louder than -14 LUFS, because lossy streaming encoders push loud masters' peaks up by about 1 dB." },
+        { "dcFilter", "Removes DC offset (a constant shift of the waveform that wastes limiter headroom) just before the limiter. 3 Hz, leave on." },
         { "limRelease", "Limiter release (base time when Auto Release is on)." },
         { "lookahead", "Limiter lookahead. Longer is smoother on transients but adds latency." },
         { "autoRelease", "Program-dependent limiter release." },

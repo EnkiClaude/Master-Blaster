@@ -35,6 +35,7 @@ struct AutoMatchSettings
     double drive = 0.0, driveMin = 0.0, driveMax = 24.0;
     bool clipperActive = false;    // in the chain and switched on
     double clipLevelDb = 0.0, clipLevelMin = -3.0;
+    double ceilingDb = -1.0;
 };
 
 struct AutoMatchAction
@@ -132,6 +133,8 @@ private:
         else if (gr <= 4.0) r += "Limiter working moderately (" + fmt (gr) + " dB): fine for most music.";
         else r += "Limiter working hard (" + fmt (gr) + " dB avg): check Delta for distortion. " + advice (m, s);
         if (! clipNote.empty()) r += " " + clipNote + ".";
+        if (m.integratedLufs > -14.0 + kTolerance && s.ceilingDb > -2.0 + 0.05)
+            r += " Louder than -14 LUFS: set Ceiling to -2 dBTP for streaming (lossy encoding pushes loud masters' peaks up by about 1 dB).";
         const double plr = m.truePeakDb - m.integratedLufs;
         if (m.truePeakDb > -100.0 && plr < 7.0) r += " Very dense (PLR " + fmt (plr) + " dB).";
         return r;

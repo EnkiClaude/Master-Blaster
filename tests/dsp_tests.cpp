@@ -5,6 +5,7 @@
 #include <complex>
 #include <ctime>
 #include <algorithm>
+#include <limits>
 #include <random>
 #include <string>
 
@@ -71,7 +72,7 @@ static void testOversamplerPassband()
 {
     for (double f : { 100.0, 1000.0, 10000.0, 18000.0, 20000.0 })
     {
-        Oversampler4x o;
+        Oversampler8x o;
         const double g = sineGainDb (f, 44100.0, [&] (double x) { return o.process (x, [] (double v) { return v; }); });
         check (std::abs (g) < (f <= 18000.0 ? 0.01 : 0.1), "oversampler passband gain @" + std::to_string ((int) f) + " Hz (dB)", g);
     }
@@ -182,6 +183,7 @@ static void testChain()
         MasterChain c;
         ChainParams p;
         p.eqOn = false; p.stereoOn = false; p.mbOn = false; p.dynOn = false; p.compOn = false; p.satOn = false; p.limOn = false;
+        p.dcFilter = false;
         c.setParams (p); c.prepare (fs);
         const int lat = c.getLatencySamples();
         std::vector<double> inL (8192), inR (8192);
@@ -302,6 +304,7 @@ static ChainParams allOff()
 {
     ChainParams p;
     p.eqOn = false; p.stereoOn = false; p.mbOn = false; p.dynOn = false; p.compOn = false; p.satOn = false; p.limOn = false;
+    p.dcFilter = false;
     return p;
 }
 
@@ -762,6 +765,17 @@ static void testAutoMatchLogic()
         check (a.kind == AutoMatchAction::gaveUp && a.message.find ("Try") != std::string::npos,
                "Auto Match gives up with advice on an unreachable target", 1);
     }
+    // 3b) Loud targets with a -1 dBTP ceiling get streaming-headroom advice; at -2 dBTP they don't.
+    {
+        AutoMatchSettings s; s.targetLufs = -10.0; s.ceilingDb = -1.0;
+        AutoMatchAction a; AutoMatchMeasurement m;
+        run (SimMix(), s, a, m);
+        const bool warned = a.message.find ("-2 dBTP") != std::string::npos;
+        s.ceilingDb = -2.0;
+        run (SimMix(), s, a, m);
+        const bool quiet = a.message.find ("-2 dBTP") == std::string::npos;
+        check (warned && quiet, "Auto Match advises a -2 dBTP ceiling for loud streaming masters (only when needed)", 1);
+    }
     // 4) The summary warns when the limiter is working hard.
     {
         AutoMatchSettings s; s.targetLufs = -7.0;
@@ -769,6 +783,103 @@ static void testAutoMatchLogic()
         run (SimMix(), s, a, m);
         check (a.kind == AutoMatchAction::done && a.message.find ("working hard") != std::string::npos,
                "Auto Match summary warns when the limiter works hard", m.avgLimiterGrDb);
+    }
+}
+
+// Worst inharmonic component (dBc, 20 Hz-20 kHz) of a sine through the chain, Blackman-Harris FFT.
+static double worstAliasDbc (ChainParams p, double fs, double f, double ampDb)
+{
+    MasterChain c; c.setParams (p); c.prepare (fs);
+    const size_t N = 1 << 15, skip = 8192;
+    const double a = dbToGain (ampDb);
+    std::vector<double> L, R;
+    runChain (c, [&] (int i, double& l, double& r) { l = r = a * std::sin (2 * kPi * f / fs * i); }, (int) (N + skip), L, R);
+    // DFT magnitudes via a simple radix-2 FFT
+    std::vector<std::complex<double>> x (N);
+    for (size_t i = 0; i < N; ++i)
+    {
+        const double t = 2 * kPi * (double) i / (double) N;
+        x[i] = L[skip + i] * (0.35875 - 0.48829 * std::cos (t) + 0.14128 * std::cos (2 * t) - 0.01168 * std::cos (3 * t));
+    }
+    for (size_t i = 1, j = 0; i < N; ++i) { size_t bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap (x[i], x[j]); }
+    for (size_t len = 2; len <= N; len <<= 1)
+    {
+        const std::complex<double> wl (std::cos (-2 * kPi / (double) len), std::sin (-2 * kPi / (double) len));
+        for (size_t i = 0; i < N; i += len)
+        {
+            std::complex<double> w (1);
+            for (size_t j = 0; j < len / 2; ++j) { const auto u = x[i + j], v = x[i + j + len / 2] * w; x[i + j] = u + v; x[i + j + len / 2] = u - v; w *= wl; }
+        }
+    }
+    const double bin = fs / (double) N;
+    std::vector<bool> harm (N / 2, false);
+    for (int k = 1; k * f < fs / 2; ++k)
+    {
+        const int c0 = (int) std::lround (k * f / bin);
+        for (int b = std::max (0, c0 - 8); b <= std::min ((int) N / 2 - 1, c0 + 8); ++b) harm[(size_t) b] = true;
+    }
+    double ref = 0, worst = 0;
+    const int cf = (int) std::lround (f / bin);
+    for (int b = cf - 6; b <= cf + 6; ++b) ref = std::max (ref, std::abs (x[(size_t) b]));
+    for (size_t b = 3; b < N / 2; ++b)
+        if (! harm[b] && b * bin > 20 && b * bin < 20000) worst = std::max (worst, std::abs (x[b]));
+    return gainToDb (worst / ref, -300.0);
+}
+
+static void testCleanDriveAndRobustness()
+{
+    // Aliasing targets from the audit (44.1 kHz, 10 kHz tone): at least 80 dB down.
+    {
+        auto p = allOff(); p.clipOn = true; p.clipSoftness = 0.0; p.limCeilingDb = -6.0;
+        const double hard = worstAliasDbc (p, 44100.0, 10000.0, 0.0);
+        check (hard < -80.0, "hard clipper 6 dB over, 10 kHz @44.1k: aliasing below -80 dBc (8x + ADAA)", hard);
+        p.clipSoftness = 0.5;
+        const double soft = worstAliasDbc (p, 44100.0, 10000.0, 0.0);
+        check (soft < -80.0, "soft clipper 6 dB over, 10 kHz @44.1k: aliasing below -80 dBc", soft);
+        const double hard96 = worstAliasDbc (p, 96000.0, 10000.0, 0.0); // 4x at 96 kHz: same internal rate
+        check (hard96 < -80.0, "soft clipper at 96 kHz (4x): aliasing below -80 dBc", hard96);
+        auto q = allOff(); q.satOn = true; q.satDriveDb = 18.0;
+        const double sat = worstAliasDbc (q, 44100.0, 10000.0, -3.0);
+        check (sat < -80.0, "saturator 18 dB drive, 10 kHz @44.1k: aliasing below -80 dBc (8x)", sat);
+    }
+    // A NaN/Inf from the host must not poison the engine.
+    {
+        ChainParams p; p.mbOn = p.dynOn = p.satOn = p.clipOn = true; p.limGainDb = 6.0;
+        MasterChain c; c.setParams (p); c.prepare (48000.0);
+        std::vector<double> L (512), R (512);
+        bool ok = true;
+        for (int b = 0; b < 200; ++b)
+        {
+            for (int i = 0; i < 512; ++i) { L[(size_t) i] = R[(size_t) i] = 0.3 * std::sin (0.05 * (b * 512 + i)); }
+            if (b == 50) { L[100] = std::numeric_limits<double>::quiet_NaN(); R[200] = std::numeric_limits<double>::infinity(); }
+            c.process (L.data(), R.data(), 512);
+            if (b > 52) for (int i = 0; i < 512; ++i) ok &= std::isfinite (L[(size_t) i]) && std::isfinite (R[(size_t) i]);
+        }
+        double pk = 0; for (double v : L) pk = std::max (pk, std::abs (v));
+        check (ok && pk > 0.1, "NaN/Inf input: audio continues normally afterwards", pk);
+    }
+    // Dither goes quiet in digital silence (auto-blank) but is present on audio.
+    {
+        ChainParams p; p.dither = 2;
+        MasterChain c; c.setParams (p); c.prepare (48000.0);
+        std::vector<double> L (512), R (512);
+        double silentPeak = 0;
+        for (int b = 0; b < 200; ++b)
+        {
+            std::fill (L.begin(), L.end(), 0.0); std::fill (R.begin(), R.end(), 0.0);
+            c.process (L.data(), R.data(), 512);
+            if (b > 20) for (double v : L) silentPeak = std::max (silentPeak, std::abs (v));
+        }
+        check (silentPeak == 0.0, "16-bit dither switches off in digital silence (output exactly 0)", silentPeak);
+    }
+    // DC filter removes an input offset before the limiter.
+    {
+        ChainParams p = allOff(); p.dcFilter = true;
+        MasterChain c; c.setParams (p); c.prepare (48000.0);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.2 + 0.1 * std::sin (2 * kPi * 1000.0 / 48000.0 * i); }, 48000 * 3, L, R, 48000 * 2);
+        double mean = 0; for (double v : L) mean += v; mean /= (double) L.size();
+        check (std::abs (mean) < 1e-3, "DC filter removes a 0.2 DC offset (remaining mean)", mean);
     }
 }
 
@@ -791,6 +902,7 @@ int main()
     testChainOrder();
     testCopiesListenLive();
     testAutoMatchLogic();
+    testCleanDriveAndRobustness();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

@@ -9,7 +9,7 @@ A one-stop **mastering chain** for your master bus: VST3 and AU (plus a standalo
 ## Signal chain
 
 ```
-Input → EQ → Match EQ → Stereo → Multiband → Dynamic EQ → Glue comp → Saturate (4x OS) → Drive → Clipper (4x OS) → True-peak limiter → Compare/Monitor → Dither
+Input → EQ → Match EQ → Stereo → Multiband → Dynamic EQ → Glue comp → Saturate (8x OS) → Drive → Clipper (8x OS + ADAA) → True-peak limiter → Compare/Monitor → Dither
 ```
 
 | Stage | What it does | Technique |
@@ -20,14 +20,16 @@ Input → EQ → Match EQ → Stereo → Multiband → Dynamic EQ → Glue comp 
 | **Multiband** | 3-band compressor with per-band gain and GR meters; **Stereo / Mid / Side** mode | LR4 crossovers that sum flat (zero latency); in M or S mode the untouched channel gets the matching allpass |
 | **Dynamic EQ** | two bells that cut only while their band is loud (de-harsh, de-ess, tame boom) | constant-Q SVF band-pass, x + (g − 1)·BP(x): per-sample gain with no coefficient recalculation |
 | **Glue Comp** | stereo-linked bus compressor, sidechain HPF, parallel mix, **auto release**, **auto makeup** | Giannoulis/Reiss soft-knee feed-forward design; dual-envelope program-dependent release |
-| **Saturate** | tanh saturation with even-harmonic "Warmth" | 4x polyphase-IIR oversampling (>100 dB image rejection, a few samples of delay) |
-| **Clipper** | soft clipper before the limiter ("clip then limit"); level relative to the ceiling, knee softness | 4x polyphase-IIR oversampled tanh-knee clipper; in the tests it cuts the limiter's average gain reduction by about a third |
+| **Saturate** | tanh saturation with even-harmonic "Warmth" | polyphase-IIR oversampling to about 350–400 kHz (8x at 44.1/48 kHz, 4x at 96 kHz, 2x at 192 kHz); aliasing under −88 dBc even at 18 dB drive |
+| **Clipper** | soft clipper before the limiter ("clip then limit"); level relative to the ceiling, knee softness | oversampled like the saturator, plus first-order antiderivative anti-aliasing (ADAA), aliasing under −94 dBc; tanh-knee; in the tests it cuts the limiter's average gain reduction by about a third |
 | **Limiter** | brickwall limiter, ceiling in dBTP, auto release, lookahead 0.5–5 ms | 16x true-peak detection with parabolic refinement (<0.05 dB error to 0.45 fs); hold plus cascaded-box gain smoothing |
 | **Compare** | **Bypass**: the dry input at the processed loudness. **Delta**: only what the processing changes | latency-aligned dry path, K-weighted 3 s loudness match |
 | **Monitor** | **Mono** (L+R)/2 for mono-compatibility checks, **Side** (L−R)/2 to hear the stereo-only content | monitoring only; the meters keep reading the stereo output |
 | **Dither** | 24-bit or 16-bit TPDF, optional noise shaping | the last stage in the chain |
 | **Meters** | momentary, short-term and integrated LUFS, true-peak max, **loudness range (LRA)**, **peak-to-loudness ratio (PLR)**, **60 s loudness history**, **vectorscope**, GR per stage, correlation | ITU-R BS.1770-4 / EBU R128 / EBU Tech 3342 |
 | **Analyzer** | long-term output spectrum (+3 dB/oct tilt), EQ curve, **reference-track overlay** (loudness-aligned) | 8192-point FFT, 1/6-octave smoothing |
+
+**Robustness and streaming headroom (v1.6):** NaN/Inf input is caught and the engine recovers by itself. A 3 Hz **DC Filter** (on by default) and dither auto-blank give exactly 0 output in digital silence. The meter, Auto Match and the loudness report suggest a −2 dBTP ceiling for masters louder than −14 LUFS, because lossy codecs push loud masters' peaks up by about 1 dB. A *Loud Streaming −10 (−2 dBTP)* preset is included. See `docs/AUDIT.md` for the full quality audit and the before/after numbers.
 
 **Second copies, Listen, Live mode, loudness report (v1.5):** every effect except Match EQ can be added a second time with its own settings (chain slots 8–15, parameter ids suffixed `_2`). The headphones on a block solo what that effect changes (its output minus its latency-aligned input). **Live** mode gives about 0.5 ms latency: sample-peak limiter, no oversampling. **Save report** writes BS.1770/R128 figures (integrated, momentary/short-term maximums, LRA, true peak, PLR), the target and the chain to a text file.
 
@@ -102,7 +104,10 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/"Master Blast
   * mono input stays mono in Mid/Side modes,
   * the delta of a transparent chain is silent,
   * the level-matched bypass is within 0.5 LU of the processed output,
-  * auto makeup holds the loudness.
+  * auto makeup holds the loudness,
+  * saturator and clipper aliasing below −80 dBc (FFT-measured) at 44.1 and 96 kHz,
+  * recovery from NaN/Inf input, dither silent in digital silence, DC removal.
+* `tools/audit/audit.cpp` is a standalone quality-audit harness (aliasing, limiter THD/IMD, response and group delay, robustness, real-time safety, CPU). See `docs/AUDIT.md`.
 * `tools/host_check` (`-DMB_BUILD_HOST_CHECK=ON`) builds two tools:
   * `mb_host_check` loads the built VST3 the way a DAW does. It processes audio at several sample rates and irregular block sizes, round-trips the state, and checks that the reported latency changes with the lookahead.
   * `mb_ui_snapshot` checks presets, snapshots, undo, user preset save/load, state restore and reference-track analysis, then renders the UI.

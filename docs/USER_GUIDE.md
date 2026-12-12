@@ -75,6 +75,7 @@ Every section has an **ON** button in its top-right corner. Turning a section of
 * **Low / Low Mid / High Mid / Air:** broad tone controls. Small moves (±1–2 dB) are usually all a master needs.
   * Muddy? Try **Low Mid −1 dB around 250–400 Hz**.
   * Dull? Try **Air +1 dB**.
+* **DC Filter:** removes inaudible DC offset (a constant shift of the waveform) that wastes headroom. It's on by default; leave it on.
 * **Mode:** *Stereo* changes everything. *Mid* changes only the centre (vocals, kick, bass). *Side* changes only the edges (wide synths, reverb, room). Example: *Side* + a little *Air* makes a mix feel wider and more open without making the vocal harsh.
 
 ### Match EQ: sound more like a song you love
@@ -117,7 +118,7 @@ Gentle analogue-style saturation.
 * **Warmth:** adds richer, "tape-like" harmonics.
 * **Mix:** blends with the clean sound.
 
-Start subtle (Drive 2–4 dB, Mix 30–60%).
+Start subtle (Drive 2–4 dB, Mix 30–60%). It stays clean even when pushed hard, because it runs internally at about 8 times the normal sample rate.
 
 ### Clipper: extra loudness, cleanly
 Shaves off the very tips of peaks before the limiter, so the limiter has less work to do. The result is usually louder and punchier than using the limiter alone.
@@ -126,12 +127,12 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 
 ### Limiter: final loudness and safety
 * **Drive:** **this is your loudness knob.** More drive is louder, but too much squashes the life out of the song. Auto Match sets it for you.
-* **Ceiling:** the absolute maximum output level. **−1.0 dBTP** is the safe value for streaming; don't go above −0.3.
+* **Ceiling:** the absolute maximum output level. **−1.0 dBTP** is the safe value for streaming; don't go above −0.3. **If your master is louder than −14 LUFS, use −2 dBTP.** Loud masters gain about 1 dB of peak level when Spotify, Apple Music or YouTube convert them to AAC/MP3/Opus. At −2 dBTP they stay clean. The meter shows an orange reminder when this applies, and the loud presets already use −2.
 * **Release / Auto Rel:** leave Auto Rel on.
 * **Lookahead:** 2 ms is a good default. Longer is smoother on drums but adds a little delay.
 * **True Peak:** keep on. It catches peaks that occur *between* samples, which would otherwise distort after MP3/AAC conversion.
 * **Live:** lowest-latency mode (about 0.5 ms) for recording or performing through Master Blaster. It uses a simpler sample-peak limiter and switches off oversampling, so **turn it off before you export** your final master.
-* **Dither:** only turn on when exporting a **16-bit** file (for example a CD master), and only if your DAW isn't already adding dither.
+* **Dither:** only turn on when exporting a **16-bit** file (for example a CD master), and only if your DAW isn't already adding dither. It goes completely silent during digital silence (for example the gap between songs), so there's no hiss there.
 
 ---
 
@@ -139,6 +140,7 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 * **It only sets the loudness, never the tone.** It turns the limiter's **Drive** knob. Your EQ, compression, saturation and chain order are left alone, so do your shaping first and run Auto Match last. If you change things afterwards, run it again.
 * **It aims straight for the target.** After the first move it learns how your mix responds to Drive, so it gets there in a few passes. If you've already been playing the song since the last **Reset**, the first pass is instant.
 * **It shares the work with the Clipper.** If the Clipper is in the chain and switched on, and the limiter is working hard (more than about 3 dB), Auto Match lowers the Clipper's **Level** a little, by up to 3 dB and never below −3 dB, so the clipper shaves the sharpest peaks and the limiter works less. It then re-checks the loudness.
+* **It warns about streaming peaks.** If the result is louder than −14 LUFS and your Ceiling is above −2 dBTP, the summary suggests setting the Ceiling to −2 dBTP (see Limiter above).
 * **It tells you how it went.** For example: "On target: −14.0 LUFS (drive +6.2 dB). Limiter working moderately (2.8 dB): fine for most music." If the limiter is working hard, or the master is very dense, it says so and suggests what to try. If the target can't be reached cleanly, it stops and explains why instead of pushing harder.
 * **It keeps going with the window closed**, and you can click **Stop Auto Match** at any time.
 * **One Undo** reverts everything it changed.
@@ -189,6 +191,7 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 |---|---|
 | Streaming release | Preset *Streaming −14* → Auto Match → check Bypass |
 | Louder club master | Preset *Loud EDM / Club* → Clipper ON → Target −8 → Auto Match |
+| Loud streaming master | Preset *Loud Streaming −10 (−2 dBTP)* → Auto Match |
 | Mix sounds dull next to a reference | Load reference → Learn match → Amount 40% |
 | Harsh cymbals | Dynamic EQ ON, band 1 at 5 kHz, Q 2, Range −4 dB |
 | Boomy bass notes | Multiband ON, lower Low Thr until the Lo meter shows 2–3 dB |
@@ -201,5 +204,5 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 * **I don't see the plugin:** restart your music app and run its plugin rescan. On a Mac, make sure the installer finished (see the first-time note in section 1).
 * **It sounds distorted:** lower **Drive**, or turn the **Clipper** Level up (towards +3 dB), and check **Delta**.
 * **It pumps or breathes:** lower the Glue Comp's ratio or raise its threshold, turn on **Auto Rel**, and raise **SC HPF**.
-* **True Peak turns red:** make sure **True Peak** is on and the Ceiling is at −1 dBTP.
+* **True Peak turns red:** make sure **True Peak** is on and the Ceiling is at −1 dBTP (−2 dBTP for loud masters).
 * **Latency:** Master Blaster delays audio by about 3 ms and tells your DAW, which compensates automatically.

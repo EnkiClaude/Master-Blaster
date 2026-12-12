@@ -1076,6 +1076,13 @@ void MeterPanel::paint (Graphics& g)
     };
     line ("Loudness range (LRA)", d.i > -69.0f ? String (d.lra, 1) + " LU" : String ("--"));
     line ("Peak to loudness (PLR)", d.i > -69.0f && d.tp > -100.0f ? String (d.tp - d.i, 1) + " dB" : String ("--"));
+    if (d.i > -14.0f && proc.state.getRawParameterValue ("limCeiling")->load() > -1.95f)
+    {
+        auto b = area.removeFromTop (20);
+        g.setColour (colours::accent2);
+        g.setFont (FontOptions (11.0f));
+        g.drawFittedText ("Loud for streaming: set Ceiling to -2 dBTP", b, Justification::centredLeft, 1);
+    }
     line ("Glue auto makeup", d.makeup > 0.05f ? "+" + String (d.makeup, 1) + " dB" : String ("off / 0.0 dB"));
     line ("Bypass level match", (d.match >= 0 ? "+" : "") + String (d.match, 1) + " dB");
     area.removeFromTop (6);
@@ -1214,7 +1221,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     eq.addToggle ("lowCutOn", "Low Cut");
     eq.addKnob ("lowShelfDb", "Low");
     eq.addKnob ("lowMidDb", "Low Mid");
-    eq.addSpacer();
+    eq.addToggle ("dcFilter", "DC Filter");
     eq.addKnob ("highMidDb", "High Mid");
     eq.addSpacer();
     eq.addKnob ("highShelfDb", "Air");

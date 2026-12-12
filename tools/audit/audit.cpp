@@ -100,6 +100,7 @@ static ChainParams allOff()
 {
     ChainParams p;
     p.eqOn = p.stereoOn = p.mbOn = p.dynOn = p.compOn = p.satOn = p.clipOn = p.limOn = false;
+    p.dcFilter = false;
     return p;
 }
 
@@ -180,17 +181,17 @@ int main (int argc, char** argv)
     std::printf ("== 1. Aliasing and harmonics (44.1 kHz, the hardest case) ==\n");
     {
         ChainParams p = allOff(); p.satOn = true; p.satDriveDb = 12.0;
-        aliasTest ("saturator drive 12 dB (4x OS)", p, 44100, 5000, -6);
-        aliasTest ("saturator drive 12 dB (4x OS)", p, 44100, 10000, -6);
+        aliasTest ("saturator drive 12 dB (8x OS)", p, 44100, 5000, -6);
+        aliasTest ("saturator drive 12 dB (8x OS)", p, 44100, 10000, -6);
         p.satDriveDb = 18.0;
-        aliasTest ("saturator drive 18 dB (4x OS)", p, 44100, 10000, -3);
+        aliasTest ("saturator drive 18 dB (8x OS)", p, 44100, 10000, -3);
         p.liveMode = true;
         aliasTest ("saturator drive 18 dB, Live (1x)", p, 44100, 10000, -3);
         ChainParams q = allOff(); q.clipOn = true; q.clipSoftness = 0.0; q.limCeilingDb = -6.0;
-        aliasTest ("hard clipper (4x OS), 6 dB over", q, 44100, 5000, 0);
-        aliasTest ("hard clipper (4x OS), 6 dB over", q, 44100, 10000, 0);
+        aliasTest ("hard clipper (8x+ADAA), 6 dB over", q, 44100, 5000, 0);
+        aliasTest ("hard clipper (8x+ADAA), 6 dB over", q, 44100, 10000, 0);
         q.clipSoftness = 0.5;
-        aliasTest ("soft clipper 50% (4x OS), 6 dB over", q, 44100, 10000, 0);
+        aliasTest ("soft clipper 50% (8x+ADAA), 6 dB over", q, 44100, 10000, 0);
         q.liveMode = true; q.clipSoftness = 0.0;
         aliasTest ("hard clipper, Live (1x), 6 dB over", q, 44100, 10000, 0);
     }
@@ -317,6 +318,24 @@ int main (int argc, char** argv)
         for (size_t at = 0; at < n; at += 512) c.process (L.data() + at, R.data() + at, (int) std::min<size_t> (512, n - at));
         writeWav (outDir + "/limited.wav", L, R, 44100);
         std::printf ("  wrote limited.wav (true peak per plugin meter: %.2f dBTP)\n", c.getMeters().truePeakMaxDb);
+    }
+    {
+        // The same material with the recommended -2 dBTP ceiling for loud streaming masters.
+        ChainParams p; p.limGainDb = 10.0; p.limCeilingDb = -2.0;
+        MasterChain c; c.setParams (p); c.prepare (44100);
+        const size_t n = 44100 * 20;
+        std::vector<double> L (n), R (n);
+        std::mt19937 rng (5); std::normal_distribution<double> nd (0.0, 0.15);
+        double s1 = 0, s2 = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            s1 = 0.9 * s1 + 0.1 * nd (rng); s2 = 0.9 * s2 + 0.1 * nd (rng);
+            const double kick = 0.6 * std::sin (2 * kPi * 50.0 / 44100.0 * (double) i) * std::exp (-(double) (i % 22050) / 3000.0);
+            L[i] = 2.5 * s1 + kick + 0.1 * nd (rng); R[i] = 2.5 * s2 + kick + 0.1 * nd (rng);
+        }
+        for (size_t at = 0; at < n; at += 512) c.process (L.data() + at, R.data() + at, (int) std::min<size_t> (512, n - at));
+        writeWav (outDir + "/limited_m2.wav", L, R, 44100);
+        std::printf ("  wrote limited_m2.wav (-2 dBTP ceiling; plugin meter: %.2f dBTP)\n", c.getMeters().truePeakMaxDb);
     }
     return 0;
 }
