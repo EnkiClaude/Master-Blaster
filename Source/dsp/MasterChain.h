@@ -101,6 +101,7 @@ struct ChainParams
     int dither = 0; // Dither::Mode
     int compare = 0; // 0 processed, 1 level-matched bypass, 2 delta (processed minus level-matched dry)
     int monitor = 0; // 0 stereo, 1 mono (L+R)/2, 2 side only (L-R)/2 on both speakers
+    double previewGainDb = 0.0; // streaming preview: monitoring-only output gain (0 = off, bit-exact)
 };
 
 struct ChainMeters
@@ -160,6 +161,7 @@ public:
         adoptOrder();
         matchCoef = msToCoef (3000.0, sr);
         corrDecay = msToCoef (300.0, sr);
+        previewCoef = msToCoef (100.0, sr);
         reset();
         updateCoefficients (true);
     }
@@ -200,6 +202,7 @@ public:
         autoMakeupDb = 0.0;
         eDry = eWet = 0.0; matchGain = 1.0;
         duck = 1.0; duckState = 0; duckPhase = 0.0;
+        previewGain = previewTarget;
     }
 
     // p: everything for the main chain (and the first copy of each effect).
@@ -208,6 +211,7 @@ public:
     {
         params = p;
         params.orderCount = std::clamp (params.orderCount, 0, (int) kMaxSlots);
+        previewTarget = p.previewGainDb == 0.0 ? 1.0 : dbToGain (std::clamp (p.previewGainDb, -40.0, 20.0));
         if (second)
         {
             ChainParams q = copy2 != nullptr ? *copy2 : ChainParams();
@@ -217,7 +221,7 @@ public:
                     q.order[(size_t) q.orderCount++] = moduleOfSlot (params.order[(size_t) i]);
             // Shared, chain-wide settings the second copies need (the clipper's threshold follows the drive and ceiling).
             q.limGainDb = p.limGainDb; q.limCeilingDb = p.limCeilingDb; q.limOn = p.limOn;
-            q.liveMode = p.liveMode; q.listen = -1; q.compare = 0; q.monitor = 0;
+            q.liveMode = p.liveMode; q.listen = -1; q.compare = 0; q.monitor = 0; q.previewGainDb = 0.0;
             second->params = q; // its order is adopted together with ours (see adoptOrder)
         }
         if (! sameOrder()) orderPending = true;
@@ -941,6 +945,15 @@ private:
             r = mix (r, std::clamp (listenR, -c, c), w);
         }
 
+        // Streaming preview: the playback gain a platform would apply (monitoring only,
+        // after the meters). Smoothed; skipped entirely at exactly unity so off is bit-exact.
+        if (previewGain != previewTarget)
+        {
+            previewGain = previewTarget + (previewGain - previewTarget) * previewCoef;
+            if (std::abs (previewGain - previewTarget) < 1.0e-7) previewGain = previewTarget;
+        }
+        if (previewGain != 1.0) { l *= previewGain; r *= previewGain; }
+
         // Dither
         l = dither.process (l, 0); r = dither.process (r, 1);
     }
@@ -1039,6 +1052,7 @@ private:
     double autoMakeupDb = 0.0, autoMakeupCoef = 0.9999;
     double corrXY = 0.0, corrXX = 1e-12, corrYY = 1e-12, corrDecay = 0.9995;
     double cachedCeilDb = 1000.0, cachedCeil = 1.0;
+    double previewGain = 1.0, previewTarget = 1.0, previewCoef = 0.999;
     ChainMeters meters;
 };
 } // namespace mb

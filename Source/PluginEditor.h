@@ -253,6 +253,7 @@ private:
     juce::TextButton saveButton { "Save" }, undoButton { "Undo" }, redoButton { "Redo" };
     std::array<juce::TextButton, 4> snapButtons;
     juce::TextButton bypassButton { "Bypass" }, deltaButton { "Delta" }, monoButton { "Mono" }, sideButton { "Side" };
+    juce::ComboBox previewBox; // streaming preview (monitoring only)
     juce::Array<juce::File> userPresetFiles;
     std::unique_ptr<juce::AlertWindow> saveDialog;
 

@@ -1032,9 +1032,28 @@ void MeterPanel::paint (Graphics& g)
              d.tp > proc.state.getRawParameterValue ("limCeiling")->load() + 0.05f ? colours::warn : colours::text);
 
     area.removeFromTop (100); // target knob and buttons (positioned in resized)
-    g.setColour (colours::dim);
-    g.setFont (FontOptions (11.0f));
-    g.drawFittedText (status, area.removeFromTop (58), Justification::topLeft, 4);
+    {
+        auto st = area.removeFromTop (58);
+        const int pf = proc.preview.load();
+        if (pf != mb::streaming::off)
+        {
+            // Hard to miss: the preview changes the plugin's output, so it must not be left on for an export.
+            auto banner = st.removeFromTop (34).toFloat();
+            g.setColour (colours::accent2);
+            g.fillRoundedRectangle (banner, 4.0f);
+            g.setColour (colours::bg);
+            g.setFont (FontOptions (12.0f, Font::bold));
+            g.drawText ("PREVIEW ON - turn off before export", banner.removeFromTop (18.0f), Justification::centred);
+            const float pg = proc.previewGainDb.load();
+            g.setFont (FontOptions (11.0f));
+            g.drawText (String (mb::streaming::rule (pf).name) + " playback gain " + (pg > 0.05f ? "+" : "") + String (std::abs (pg) < 0.05f ? 0.0f : pg, 1)
+                            + " dB (monitoring only)" + (d.i <= -69.0f ? ", measuring..." : ""),
+                        banner, Justification::centred);
+        }
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawFittedText (status, st, Justification::topLeft, pf != mb::streaming::off ? 2 : 4);
+    }
 
     auto bar = [&] (const String& name, float value, float minV, float maxV, bool fromRight, Colour c)
     {
@@ -1102,6 +1121,33 @@ void MeterPanel::paint (Graphics& g)
         g.fillRect (Rectangle<float> (x - 2.0f, track.getY() - 2.0f, 4.0f, track.getHeight() + 4.0f));
         g.setColour (colours::text);
         g.drawText (String (d.corr, 2), txt, Justification::centredRight);
+    }
+
+    // Streaming normalisation: how much each service would turn this master down (or up).
+    {
+        area.removeFromTop (8);
+        auto head = area.removeFromTop (18);
+        g.setColour (colours::text);
+        g.setFont (FontOptions (13.0f, Font::bold));
+        g.drawText ("STREAMING", head, Justification::centredLeft);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (10.0f));
+        g.drawText ("playback gain (estimate)", head, Justification::centredRight);
+        const int pfOn = proc.preview.load();
+        const int rows = 3, colW = area.getWidth() / 2;
+        auto grid = area.removeFromTop (rows * 16);
+        for (int pf = mb::streaming::spotify; pf < mb::streaming::numPlatforms; ++pf)
+        {
+            const int i = pf - mb::streaming::spotify;
+            auto b = Rectangle<int> (grid.getX() + (i / rows) * colW, grid.getY() + (i % rows) * 16, colW - (i / rows == 0 ? 12 : 0), 16);
+            const double gdb = mb::streaming::normalisationGainDb (pf, d.i, d.tp);
+            g.setFont (FontOptions (11.0f, pf == pfOn ? Font::bold : Font::plain));
+            g.setColour (pf == pfOn ? colours::accent2 : colours::dim);
+            g.drawText (mb::streaming::rule (pf).name, b, Justification::centredLeft);
+            g.setColour (pf == pfOn ? colours::accent2 : colours::text);
+            g.drawText (d.i <= -69.0f ? String ("--") : (gdb > 0.05 ? "+" : "") + String (std::abs (gdb) < 0.05 ? 0.0 : gdb, 1) + " dB",
+                        b, Justification::centredRight);
+        }
     }
 
     // Loudness history: last 60 s of short-term (line) and momentary (faint) loudness, with the target.
@@ -1346,7 +1392,14 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     deltaButton.setTooltip ("Hear only what the processing adds or removes (processed minus level-matched input).");
     bypassButton.onClick = [this] { setCompare (proc.compare.load() == MasterBlasterProcessor::compareBypass ? 0 : MasterBlasterProcessor::compareBypass); };
     deltaButton.onClick = [this] { setCompare (proc.compare.load() == MasterBlasterProcessor::compareDelta ? 0 : MasterBlasterProcessor::compareDelta); };
-    for (auto* c : std::initializer_list<Component*> { &presetBox, &saveButton, &undoButton, &redoButton, &bypassButton, &deltaButton, &monoButton, &sideButton })
+    previewBox.addItem ("Preview: off", 1);
+    for (int pf = mb::streaming::spotify; pf < mb::streaming::numPlatforms; ++pf)
+        previewBox.addItem (String ("Preview: ") + mb::streaming::rule (pf).name, pf + 1);
+    previewBox.setTooltip ("Streaming preview (MONITORING ONLY): hear your master at the level a streaming service will play it, "
+                           "using the measured integrated loudness (and true peak). Use it to compare with references at the same level. "
+                           "It changes the plugin's output, so TURN IT OFF BEFORE EXPORTING. Never saved with the session or presets.");
+    previewBox.onChange = [this] { proc.preview.store (jmax (0, previewBox.getSelectedId() - 1)); timerCallback(); };
+    for (auto* c : std::initializer_list<Component*> { &presetBox, &saveButton, &undoButton, &redoButton, &bypassButton, &deltaButton, &monoButton, &sideButton, &previewBox })
         content.addAndMakeVisible (c);
 
     for (auto* c : std::initializer_list<Component*> { &eq, &stereo, &sat, &mb, &dyn, &glue, &clip, &lim, &analyzer, &meters, &chainStrip })
@@ -1413,6 +1466,13 @@ void MasterBlasterEditor::timerCallback()
     deltaButton.setToggleState (proc.compare.load() == MasterBlasterProcessor::compareDelta, dontSendNotification);
     monoButton.setToggleState (proc.monitor.load() == MasterBlasterProcessor::monitorMono, dontSendNotification);
     sideButton.setToggleState (proc.monitor.load() == MasterBlasterProcessor::monitorSide, dontSendNotification);
+    {
+        const int pf = proc.preview.load();
+        if (previewBox.getSelectedId() != pf + 1 && ! previewBox.isPopupActive()) previewBox.setSelectedId (pf + 1, dontSendNotification);
+        previewBox.setColour (ComboBox::backgroundColourId, pf != 0 ? mbgui::colours::accent2 : mbgui::colours::bg);
+        previewBox.setColour (ComboBox::textColourId, pf != 0 ? mbgui::colours::bg : mbgui::colours::dim);
+        previewBox.setColour (ComboBox::arrowColourId, pf != 0 ? mbgui::colours::bg : mbgui::colours::dim);
+    }
     if (presetBox.getText() != proc.currentPresetName && ! presetBox.isPopupActive())
         presetBox.setText (proc.currentPresetName, dontSendNotification);
 }
@@ -1512,6 +1572,8 @@ void MasterBlasterEditor::resized()
         auto c = Rectangle<int> (gap + leftW + gap, 0, metersW, headerH).withSizeKeepingCentre (metersW, 28);
         const int w = (metersW - 3 * 5) / 4;
         for (auto* b : { &bypassButton, &deltaButton, &monoButton, &sideButton }) { b->setBounds (c.removeFromLeft (w)); c.removeFromLeft (5); }
+        // Streaming preview sits just left of them, in the free space after Redo.
+        previewBox.setBounds (Rectangle<int> (gap + leftW + gap - 9 - 122, 0, 122, headerH).withSizeKeepingCentre (122, 28));
     }
 
     auto placeRow = [&] (std::initializer_list<mbgui::Panel*> panels, int y)
