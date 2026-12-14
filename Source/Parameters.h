@@ -11,6 +11,8 @@ inline const juce::StringArray lookaheadChoices { "0.5 ms", "1 ms", "2 ms", "3 m
 inline constexpr double lookaheadMs[] { 0.5, 1.0, 2.0, 3.0, 5.0 };
 inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped" };
 inline const juce::StringArray msChoices { "Stereo", "Mid", "Side" };
+inline const juce::StringArray glueStyleChoices { "Classic", "Smooth", "Punch" };
+inline const juce::StringArray dynDirChoices { "Cut", "Boost" };
 
 inline juce::NormalisableRange<float> freqRange (float lo, float hi)
 {
@@ -148,6 +150,8 @@ inline APVTS::ParameterLayout createLayout()
         fl ("dyn" + String (b) + "Q", n + "Q", skewed (0.3f, 8.0f, 1.5f), dynQDef[b], "");
         fl ("dyn" + String (b) + "Thresh", n + "Threshold", { -60.0f, 0.0f, 0.01f }, -24.0f, "dB");
         fl ("dyn" + String (b) + "Range", n + "Range", { -18.0f, 0.0f, 0.01f }, -4.0f, "dB");
+        ch ("dyn" + String (b) + "Mode", n + "Mode", msChoices, 0);
+        ch ("dyn" + String (b) + "Dir", n + "Direction", dynDirChoices, 0);
     }
     fl ("dynAttack", "Dyn Attack", skewed (0.1f, 100.0f, 5.0f), 5.0f, "ms");
     fl ("dynRelease", "Dyn Release", skewed (10.0f, 1000.0f, 120.0f), 120.0f, "ms");
@@ -163,6 +167,7 @@ inline APVTS::ParameterLayout createLayout()
     fl ("compScHpf", "Glue SC HPF", freqRange (10.0f, 400.0f), 90.0f, "Hz");
     bo ("compAutoRel", "Glue Auto Release", false);
     bo ("compAutoMakeup", "Glue Auto Makeup", false);
+    ch ("compStyle", "Glue Style", glueStyleChoices, 0);
 
     bo ("satOn", "Saturate On", false);
     fl ("satDrive", "Saturate Drive", { 0.0f, 18.0f, 0.01f }, 3.0f, "dB");
@@ -218,10 +223,12 @@ public:
             dynQ[(size_t) b] = r ("dyn" + juce::String (b) + "Q");
             dynThresh[(size_t) b] = r ("dyn" + juce::String (b) + "Thresh");
             dynRange[(size_t) b] = r ("dyn" + juce::String (b) + "Range");
+            dynMode[(size_t) b] = r ("dyn" + juce::String (b) + "Mode");
+            dynDir[(size_t) b] = r ("dyn" + juce::String (b) + "Dir");
         }
         matchOn = r ("matchOn"); matchAmount = r ("matchAmount");
         for (int i = 0; i < mb::MatchEq::kBands; ++i) matchGain[(size_t) i] = r ("match" + juce::String (i));
-        compAutoRel = r ("compAutoRel"); compAutoMakeup = r ("compAutoMakeup");
+        compAutoRel = r ("compAutoRel"); compAutoMakeup = r ("compAutoMakeup"); compStyle = r ("compStyle");
         stereoOn = r ("stereoOn"); width = r ("width"); monoBassOn = r ("monoBassOn"); monoBassHz = r ("monoBassHz");
         mbOn = r ("mbOn"); xoverLow = r ("xoverLow"); xoverHigh = r ("xoverHigh");
         for (int b = 0; b < 3; ++b)
@@ -258,10 +265,13 @@ public:
         {
             p.dynHz[i] = g (dynHz[i]); p.dynQ[i] = g (dynQ[i]);
             p.dynThreshDb[i] = g (dynThresh[i]); p.dynRangeDb[i] = g (dynRange[i]);
+            p.dynMode[i] = juce::jlimit (0, 2, (int) std::lround (g (dynMode[i])));
+            p.dynBelow[i] = std::lround (g (dynDir[i])) == 1;
         }
         p.matchOn = b (matchOn); p.matchAmount = g (matchAmount) * 0.01;
         for (size_t i = 0; i < (size_t) mb::MatchEq::kBands; ++i) p.matchGainsDb[i] = g (matchGain[i]);
         p.compAutoRelease = b (compAutoRel); p.compAutoMakeup = b (compAutoMakeup);
+        p.compStyle = juce::jlimit (0, 2, (int) std::lround (g (compStyle)));
         p.stereoOn = b (stereoOn); p.width = g (width) * 0.01; p.monoBassOn = b (monoBassOn); p.monoBassHz = g (monoBassHz);
         p.mbOn = b (mbOn); p.xoverLowHz = g (xoverLow); p.xoverHighHz = g (xoverHigh);
         for (size_t i = 0; i < 3; ++i)
@@ -294,7 +304,8 @@ private:
     P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode, dcFilter;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
-    std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {};
+    std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {}, dynMode {}, dynDir {};
+    P compStyle;
 };
 // Tooltip text for every control.
 inline juce::String tooltipFor (const juce::String& idIn)
@@ -328,6 +339,7 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "compMakeup", "Manual makeup gain." }, { "compMix", "Parallel mix of compressed and dry signal." },
         { "compScHpf", "Sidechain high-pass: stops the kick and bass from pumping the whole mix." },
         { "compAutoRel", "Program-dependent release: fast after transients, slow on sustained material." },
+        { "compStyle", "Compressor character. Classic: the original clean glue. Smooth: very transparent and program-dependent (RMS detection, wide soft knee, release that slows down on dense passages), for gentle master glue. Punch: peak detection, slower attack and faster release, so drum hits keep their snap." },
         { "compAutoMakeup", "Adds back the average gain reduction so loudness stays the same while you compress." },
         { "satOn", "Saturation on/off." }, { "satDrive", "Saturation drive (output auto-compensated)." },
         { "satWarmth", "Adds even harmonics (asymmetric curve)." }, { "satMix", "Parallel saturation mix." },
@@ -358,7 +370,9 @@ inline juce::String tooltipFor (const juce::String& idIn)
         if (id.endsWith ("Hz")) return "Dynamic band centre frequency.";
         if (id.endsWith ("Q")) return "Dynamic band width.";
         if (id.endsWith ("Thresh")) return "The band starts cutting when its level passes this threshold.";
-        if (id.endsWith ("Range")) return "The most this band may cut.";
+        if (id.endsWith ("Range")) return "The most this band may cut (or boost, with Boost below).";
+        if (id.endsWith ("Mode")) return "Work on both channels (Stereo), only the centre (Mid) or only the sides (Side). Side is handy for harshness or mud that lives only in the stereo edges.";
+        if (id.endsWith ("Dir")) return "Cut: turn the band down while it is louder than the threshold. Boost: lift the band (by up to the Range amount) while it is quieter than the threshold.";
     }
     return {};
 }

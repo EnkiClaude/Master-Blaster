@@ -883,6 +883,280 @@ static void testCleanDriveAndRobustness()
     }
 }
 
+// v1.6 Compressor, verbatim, to prove the Classic style is bit-exact with it.
+namespace legacy {
+class Compressor
+{
+public:
+    void prepare (double sr) { sampleRate = sr; reset(); }
+    void reset() { yL = yF = yS = 0.0; rmsState = 0.0; }
+
+    void setParams (double thresholdDb, double ratio, double kneeDb, double attackMs, double releaseMs,
+                    double rmsMs = 0.0, bool programDependentRelease = false) noexcept
+    {
+        thr = thresholdDb;
+        slope = 1.0 - 1.0 / std::max (1.0, ratio);
+        knee = std::max (0.0, kneeDb);
+        aA = msToCoef (attackMs, sampleRate);
+        aR = msToCoef (releaseMs, sampleRate);
+        aRms = msToCoef (rmsMs, sampleRate);
+        autoRel = programDependentRelease;
+        // Program-dependent ("auto") release uses two envelopes:
+        //   fast: normal attack, release at 1/3 of the setting, so transients recover quickly;
+        //   slow: 15x slower attack and 4x slower release, so it tracks the sustained level.
+        // The gain reduction is the larger of the two. A drum hit dips briefly and
+        // comes straight back, while a dense passage settles into steady reduction
+        // instead of pumping.
+        aRFast = msToCoef (releaseMs / 3.0, sampleRate);
+        aASlow = msToCoef (attackMs * 15.0 + 50.0, sampleRate);
+        aRSlow = msToCoef (releaseMs * 4.0, sampleRate);
+    }
+
+    // Static curve: gain reduction in dB (>= 0) for an input level in dB.
+    double staticReduction (double xdb) const noexcept
+    {
+        const double over = xdb - thr;
+        if (knee > 0.0 && 2.0 * std::abs (over) <= knee)
+        {
+            const double t = over + knee * 0.5;
+            return slope * t * t / (2.0 * knee);
+        }
+        return over > 0.0 ? slope * over : 0.0;
+    }
+
+    // Takes the linear detector input (the stereo-linked peak) and returns the linear gain.
+    inline double process (double detector) noexcept
+    {
+        double level = std::abs (detector);
+        if (aRms > 0.0)
+        {
+            rmsState = undenorm (level * level + (rmsState - level * level) * aRms);
+            level = std::sqrt (rmsState * 2.0); // a sine's RMS reads as its peak, so thresholds stay comparable
+        }
+        const double xL = staticReduction (gainToDb (level, -200.0));
+        if (! autoRel)
+        {
+            yL = xL > yL ? aA * yL + (1.0 - aA) * xL : aR * yL + (1.0 - aR) * xL;
+            yL = undenorm (yL);
+        }
+        else
+        {
+            yF = xL > yF ? aA * yF + (1.0 - aA) * xL : aRFast * yF + (1.0 - aRFast) * xL;
+            yS = xL > yS ? aASlow * yS + (1.0 - aASlow) * xL : aRSlow * yS + (1.0 - aRSlow) * xL;
+            yF = undenorm (yF); yS = undenorm (yS);
+            yL = std::max (yF, yS);
+        }
+        lastGain = std::exp (-yL * 0.11512925464970229); // dB -> linear
+        return lastGain;
+    }
+
+    double getReductionDb() const noexcept { return yL; }
+    double getLastGain() const noexcept { return lastGain; }
+
+private:
+    double sampleRate = 44100.0;
+    double lastGain = 1.0;
+    double thr = 0.0, slope = 0.0, knee = 6.0;
+    double aA = 0.0, aR = 0.0, aRms = 0.0, aRFast = 0.0, aASlow = 0.0, aRSlow = 0.0;
+    bool autoRel = false;
+    double yL = 0.0, yF = 0.0, yS = 0.0, rmsState = 0.0;
+};
+} // namespace legacy
+
+// Glue styles: Classic bit-exact with v1.6; every style settles at the static
+// curve's reduction; Smooth distorts a 50 Hz tone less than Classic at the same GR.
+static void testGlueStyles()
+{
+    const double fs = 48000.0;
+    {
+        // Classic against the verbatim v1.6 compressor, on noise with changing settings.
+        std::mt19937 rng (7);
+        std::normal_distribution<double> nd (0.0, 0.3);
+        bool exact = true;
+        for (bool autoRel : { false, true })
+        {
+            Compressor c; legacy::Compressor ref;
+            c.prepare (fs); ref.prepare (fs);
+            for (int i = 0; i < 96000; ++i)
+            {
+                if (i % 32 == 0)
+                {
+                    const double thr = -30.0 + 10.0 * std::sin (i * 1e-4), rel = 100.0 + 50.0 * std::sin (i * 3e-5);
+                    c.setParams (thr, 3.0, 6.0, 10.0, rel, 5.0, autoRel, Compressor::classic);
+                    ref.setParams (thr, 3.0, 6.0, 10.0, rel, 5.0, autoRel);
+                }
+                const double x = nd (rng) * (i % 20000 < 10000 ? 1.0 : 0.05);
+                exact &= c.process (x) == ref.process (x) && c.getReductionDb() == ref.getReductionDb();
+            }
+        }
+        check (exact, "glue Classic style bit-exact with the v1.6 compressor (1 = yes)", exact ? 1.0 : 0.0);
+    }
+
+    // Step response: 1 kHz tone 12 dB over a -24 dB threshold, ratio 4 -> 9 dB static GR.
+    const char* names[] { "Classic", "Smooth", "Punch" };
+    double t90[3] {}, rel90[3] {};
+    for (int st = 0; st < 3; ++st)
+    {
+        Compressor c; c.prepare (fs);
+        c.setParams (-24.0, 4.0, 6.0, 10.0, 150.0, 5.0, false, st);
+        double gr = 0, peakGr = 0; int onset = -1, off = -1;
+        const int n = (int) (fs * 3);
+        for (int i = 0; i < n; ++i)
+        {
+            const double a = i < 2 * (int) fs ? dbToGain (-12.0) : 0.0;
+            c.process (a * std::sin (2 * kPi * 1000.0 / fs * i));
+            const double y = c.getReductionDb();
+            if (i < 2 * (int) fs)
+            {
+                if (onset < 0 && y > 0.9 * 9.0) onset = i;
+                if (i > (int) fs) { gr += y; peakGr = std::max (peakGr, y); }
+            }
+            else if (off < 0 && y < 0.9) off = i - 2 * (int) fs;
+        }
+        gr /= fs - 1.0;
+        t90[st] = onset / fs * 1000.0; rel90[st] = off / fs * 1000.0;
+        check (std::abs (gr - 9.0) < 0.5, std::string ("glue ") + names[st] + ": steady GR on a +12 dB step (want 9 dB)", gr);
+        check (peakGr < 10.0, std::string ("glue ") + names[st] + ": no GR overshoot after settling (dB)", peakGr);
+        std::printf ("       %s: 90%% of GR after %.1f ms, release to 10%% after %.0f ms\n", names[st], t90[st], rel90[st]);
+    }
+    {
+        // Smooth's release adapts: after a short burst it lets go faster than after a sustained passage.
+        auto releaseAfter = [&] (double burstMs)
+        {
+            Compressor c; c.prepare (fs);
+            c.setParams (-24.0, 4.0, 6.0, 10.0, 150.0, 5.0, false, Compressor::smooth);
+            const int on = (int) (burstMs * 0.001 * fs);
+            double peak = 0;
+            for (int i = 0; i < on; ++i) { c.process (0.25 * std::sin (2 * kPi * 1000.0 / fs * i)); peak = std::max (peak, c.getReductionDb()); }
+            for (int i = 0; i < (int) fs * 3; ++i) { c.process (0.0); if (c.getReductionDb() < 0.5 * peak) return 1000.0 * i / fs; }
+            return 3000.0;
+        };
+        const double shortRel = releaseAfter (40.0), longRel = releaseAfter (2000.0);
+        std::printf ("       Smooth: time to half GR after a 40 ms burst %.0f ms, after 2 s %.0f ms\n", shortRel, longRel);
+        check (shortRel < 0.6 * longRel, "glue Smooth release faster after a transient than after a sustained passage (ms)", shortRel);
+    }
+    check (t90[2] > 1.5 * t90[0], "glue Punch attacks slower than Classic (ms to 90% GR)", t90[2]);
+    check (rel90[2] < 0.75 * rel90[0], "glue Punch releases faster than Classic (ms to 10% GR)", rel90[2]);
+
+    // 50 Hz tone, fast settings (where gain ripple shows): THD at matched reduction.
+    auto run50 = [&] (int st, double thr, double& grOut)
+    {
+        Compressor c; c.prepare (fs);
+        c.setParams (thr, 4.0, 6.0, 5.0, 60.0, 5.0, false, st);
+        const int n = (int) fs * 3, start = (int) fs * 2;
+        std::vector<double> y;
+        double gr = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double x = 0.5 * std::sin (2 * kPi * 50.0 / fs * i);
+            const double g = c.process (x);
+            if (i >= start) { y.push_back (x * g); gr += c.getReductionDb(); }
+        }
+        grOut = gr / (double) y.size();
+        auto amp = [&] (double f)
+        {
+            double sc = 0, ss = 0;
+            for (size_t k = 0; k < y.size(); ++k)
+            {
+                const double ph = 2 * kPi * f / fs * (double) (k + (size_t) start);
+                sc += y[k] * std::cos (ph); ss += y[k] * std::sin (ph);
+            }
+            return std::sqrt (sc * sc + ss * ss);
+        };
+        double h = 0;
+        for (int k = 2; k <= 12; ++k) { const double a = amp (50.0 * k); h += a * a; }
+        return 100.0 * std::sqrt (h) / amp (50.0);
+    };
+    double grC = 0;
+    const double thdC = run50 (Compressor::classic, -16.0, grC);
+    double thd[3] { thdC, 0, 0 }, grs[3] { grC, 0, 0 };
+    for (int st = 1; st < 3; ++st)
+    {
+        // Find the threshold that gives the same average reduction as Classic.
+        double lo = -40.0, hi = 0.0, gr = 0;
+        for (int it = 0; it < 30; ++it)
+        {
+            const double mid = 0.5 * (lo + hi);
+            thd[st] = run50 (st, mid, gr);
+            (gr > grC ? lo : hi) = mid;
+        }
+        grs[st] = gr;
+    }
+    for (int st = 0; st < 3; ++st)
+        std::printf ("       50 Hz, ratio 4, 5/60 ms: %s THD %.3f %% at %.2f dB GR\n", names[st], thd[st], grs[st]);
+    check (std::abs (grs[1] - grC) < 0.1, "glue Smooth GR matched to Classic for the THD test (dB)", grs[1]);
+    check (thd[1] < 0.5 * thdC, "glue Smooth THD on 50 Hz below half of Classic's (%)", thd[1]);
+    check (thd[2] < thdC, "glue Punch THD on 50 Hz below Classic's (peak hold) (%)", thd[2]);
+
+    // Chain level: the style menu reaches the glue compressor and its meter.
+    for (int st = 0; st < 3; ++st)
+    {
+        MasterChain c; auto p = allOff();
+        p.compOn = true; p.compStyle = st; p.compThreshDb = -24.0; p.compRatio = 4.0;
+        c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.25 * std::sin (2 * kPi * 1000.0 / fs * i); }, (int) fs * 2, L, R, (int) fs);
+        check (std::abs (c.getMeters().compGrDb - 9.0) < 0.6, std::string ("chain glue ") + names[st] + ": meter reads ~9 dB GR", c.getMeters().compGrDb);
+    }
+}
+
+// Dynamic EQ per-band Mid / Side mode and Boost-below direction.
+static void testDynEqModes()
+{
+    const double fs = 48000.0;
+    auto run = [&] (int mode, bool below, double ampDb, bool sideOnly, std::vector<double>& L, std::vector<double>& R, bool dynOn = true)
+    {
+        MasterChain c; auto p = allOff();
+        p.dynOn = dynOn; p.dynHz = { 3000.0, 3000.0 }; p.dynQ = { 2.0, 2.0 };
+        p.dynThreshDb = { -30.0, 0.0 }; p.dynRangeDb = { -6.0, 0.0 };
+        p.dynMode = { mode, 0 }; p.dynBelow = { below, false };
+        c.setParams (p); c.prepare (fs);
+        const double a = dbToGain (ampDb);
+        std::mt19937 rng (3); std::normal_distribution<double> nd (0.0, 0.05);
+        runChain (c, [&] (int i, double& l, double& r)
+                  {
+                      const double x = a * std::sin (2 * kPi * 3000.0 / fs * i);
+                      if (sideOnly) { l = x; r = -x; } else { const double n = nd (rng); l = x + n; r = x + n; }
+                  }, (int) fs, L, R, (int) fs / 2);
+        return rmsDb (L) - gainToDb (a / std::sqrt (2.0));
+    };
+    {
+        // Side mode on a mono signal: bit-exact with the module off.
+        std::vector<double> L, R, L0, R0;
+        run (2, false, -6.0, false, L, R);
+        run (2, false, -6.0, false, L0, R0, false);
+        bool same = L == L0 && R == R0;
+        check (same, "dyn EQ Side mode leaves a loud mono signal bit-exact (1 = yes)", same ? 1.0 : 0.0);
+    }
+    std::vector<double> L, R;
+    const double sideCut = run (2, false, -6.0, true, L, R);
+    check (sideCut < -5.0 && sideCut > -6.5, "dyn EQ Side mode cuts a loud side-only tone by ~range (dB)", sideCut);
+    bool antiphase = true; for (size_t i = 0; i < L.size(); ++i) antiphase &= std::abs (L[i] + R[i]) < 1e-12;
+    check (antiphase, "dyn EQ Side mode keeps side-only content side-only (1 = yes)", antiphase ? 1.0 : 0.0);
+    L.clear(); R.clear();
+    const double midOnSide = run (1, false, -6.0, true, L, R);
+    check (std::abs (midOnSide) < 0.01, "dyn EQ Mid mode leaves side-only content untouched (dB)", midOnSide);
+    L.clear(); R.clear();
+    const double stereoSide = run (0, false, -6.0, true, L, R);
+    check (stereoSide < -5.0, "dyn EQ Stereo mode still cuts side content (dB)", stereoSide);
+
+    // Boost below: a quiet in-band tone rises by |range|, a loud one is untouched.
+    auto tone = [&] (bool below, double ampDb)
+    {
+        MasterChain c; auto p = allOff();
+        p.dynOn = true; p.dynHz = { 3000.0, 3000.0 }; p.dynQ = { 2.0, 2.0 };
+        p.dynThreshDb = { -30.0, 0.0 }; p.dynRangeDb = { -6.0, 0.0 }; p.dynBelow = { below, false };
+        c.setParams (p); c.prepare (fs);
+        const double a = dbToGain (ampDb);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = a * std::sin (2 * kPi * 3000.0 / fs * i); }, (int) fs, L, R, (int) fs / 2);
+        return rmsDb (L) - gainToDb (a / std::sqrt (2.0));
+    };
+    const double quietUp = tone (true, -50.0), loudUp = tone (true, -6.0);
+    check (quietUp > 5.5 && quietUp < 6.05, "dyn EQ Boost below: quiet in-band tone raised by ~|range| (dB)", quietUp);
+    check (std::abs (loudUp) < 0.05, "dyn EQ Boost below: loud in-band tone untouched (dB)", loudUp);
+}
+
 int main()
 {
     testHalfband();
@@ -903,6 +1177,8 @@ int main()
     testCopiesListenLive();
     testAutoMatchLogic();
     testCleanDriveAndRobustness();
+    testGlueStyles();
+    testDynEqModes();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

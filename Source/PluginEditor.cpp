@@ -140,8 +140,10 @@ void GrStrip::timerCallback()
 {
     for (size_t i = 0; i < items.size(); ++i)
     {
-        const float v = jmax (0.0f, items[i].value());
-        shown[i] = v > shown[i] ? v : jmax (v, shown[i] - 0.5f);
+        // Positive = reduction, negative = boost (Dynamic EQ "Boost below"); both fall back slowly.
+        const float v = items[i].value();
+        if (v >= 0.0f) shown[i] = v > shown[i] ? v : jmax (v, shown[i] - 0.5f);
+        else           shown[i] = v < shown[i] ? v : jmin (v, shown[i] + 0.5f);
     }
     repaint();
 }
@@ -160,11 +162,13 @@ void GrStrip::paint (Graphics& g)
         auto track = cell.withSizeKeepingCentre (cell.getWidth(), 6.0f);
         g.setColour (colours::bg);
         g.fillRoundedRectangle (track, 2.0f);
-        const float frac = jlimit (0.0f, 1.0f, shown[(size_t) i] / maxDb);
-        g.setColour (colours::accent2);
-        g.fillRoundedRectangle (track.withLeft (track.getRight() - track.getWidth() * frac), 2.0f);
+        const float sv = shown[(size_t) i];
+        const float frac = jlimit (0.0f, 1.0f, std::abs (sv) / maxDb);
+        g.setColour (sv < 0.0f ? colours::accent : colours::accent2);
+        if (sv < 0.0f) g.fillRoundedRectangle (track.withWidth (track.getWidth() * frac), 2.0f); // boost grows from the left
+        else           g.fillRoundedRectangle (track.withLeft (track.getRight() - track.getWidth() * frac), 2.0f);
         g.setColour (colours::text);
-        g.drawText (shown[(size_t) i] < 0.05f ? String ("0.0") : String (-shown[(size_t) i], 1), txt, Justification::centredRight);
+        g.drawText (std::abs (sv) < 0.05f ? String ("0.0") : (sv < 0.0f ? "+" + String (-sv, 1) : String (-sv, 1)), txt, Justification::centredRight);
     }
 }
 
@@ -1200,8 +1204,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
       stereo (p.state, "Stereo", "stereoOn", 2),
       sat (p.state, "Saturate", "satOn", 2),
       mb (p.state, "Multiband", "mbOn", 7),
-      dyn (p.state, "Dynamic EQ", "dynOn", 5),
-      glue (p.state, "Glue Comp", "compOn", 5),
+      dyn (p.state, "Dynamic EQ", "dynOn", 7),
+      glue (p.state, "Glue Comp", "compOn", 6),
       clip (p.state, "Clipper", "clipOn", 2),
       lim (p.state, "Limiter", "limOn", 4),
       analyzer (p),
@@ -1262,11 +1266,15 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     dyn.addKnob ("dyn0Q", "1 Q");
     dyn.addKnob ("dyn0Thresh", "1 Thr");
     dyn.addKnob ("dyn0Range", "1 Range");
+    dyn.addChoice ("dyn0Mode", "1 Mode");
+    dyn.addChoice ("dyn0Dir", "1 Action");
     dyn.addKnob ("dynAttack", "Attack");
     dyn.addKnob ("dyn1Hz", "2 Freq");
     dyn.addKnob ("dyn1Q", "2 Q");
     dyn.addKnob ("dyn1Thresh", "2 Thr");
     dyn.addKnob ("dyn1Range", "2 Range");
+    dyn.addChoice ("dyn1Mode", "2 Mode");
+    dyn.addChoice ("dyn1Dir", "2 Action");
     dyn.addKnob ("dynRelease", "Release");
     dyn.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                 { "1", [&m] { return m.dynGr[0].load(); } },
@@ -1278,6 +1286,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     glue.addKnob ("compAttack", "Attack");
     glue.addKnob ("compRelease", "Release");
     glue.addKnob ("compKnee", "Knee");
+    glue.addChoice ("compStyle", "Style");
     glue.addKnob ("compScHpf", "SC HPF");
     glue.addKnob ("compMakeup", "Makeup");
     glue.addKnob ("compMix", "Mix");
@@ -1353,7 +1362,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     addMouseListener (this, true); // every click starts a new undo step
 
     // Rows: [EQ | Limiter] [Multiband | Glue] [Dynamic EQ | Stereo | Saturate] [Analyzer], meters on the right.
-    leftW = jmax (eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth());
+    leftW = std::max ({ eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth(),
+                    dyn.preferredWidth() + stereo.preferredWidth() + sat.preferredWidth() + clip.preferredWidth() + 3 * gap });
     rowH = std::max ({ eq.preferredHeight(), lim.preferredHeight(), mb.preferredHeight(), glue.preferredHeight(), dyn.preferredHeight() });
     baseW = gap + leftW + gap + metersW + gap;
     baseH = headerH + chainH + gap + 3 * (rowH + gap) + analyzerH + gap;

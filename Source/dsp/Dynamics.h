@@ -9,15 +9,52 @@ namespace mb
 // Massberg & Reiss, "Digital Dynamic Range Compressor Design", JAES 2012).
 // It gives clean attack and release with no release-time drift and none of the
 // pumping a level detector placed before the gain computer causes.
+//
+// Styles (the Glue compressor's Style menu; everything else uses Classic):
+//   Classic: the design above, bit-exact with earlier versions.
+//   Smooth:  a transparent "glue" character. A 30 ms RMS detector, a soft knee of
+//            at least 10 dB and a log-domain feedback loop: the gain computer looks
+//            at the estimated output level (input level minus the current
+//            reduction) with a feedback slope of ratio - 1, which gives the same
+//            static curve as feed-forward above the knee. The attack time constant
+//            is scaled so the knob keeps its meaning at full ratio, which makes light
+//            compression in the knee clamp more slowly than heavy compression (a
+//            gentle onset). The release heads for the feed-forward curve of the
+//            input level (so it doesn't stretch when the music stops) and adapts: when the reduction sits above its
+//            long-term average (a transient) it lets go at half the set time; when it
+//            sits at the average (dense material) it releases at twice the set time,
+//            so sustained passages don't pump. A last short smoother on the
+//            reduction removes the remaining low-frequency ripple (less distortion).
+//   Punch:   peak detection with a 12 ms peak hold (so bass waveforms don't make the
+//            gain ripple), twice the set attack and half the set release: the
+//            transient's front passes before the compressor clamps down, and it
+//            recovers quickly. Auto release works as in Classic.
+// The Dynamic EQ also uses an upward ("boost below threshold") mode, see setUpward().
 class Compressor
 {
 public:
+    enum Style { classic = 0, smooth = 1, punch = 2 };
+
     void prepare (double sr) { sampleRate = sr; reset(); }
-    void reset() { yL = yF = yS = 0.0; rmsState = 0.0; }
+    void reset() { yL = yF = yS = 0.0; rmsState = 0.0; ySm = yAvg = 0.0; held = 0.0; holdCount = 0; }
+
+    // Upward mode (Dynamic EQ "Boost below"): the gain *rises* by up to maxBoostDb while
+    // the level is under the threshold. getReductionDb() then returns the boost (>= 0)
+    // and process() returns a gain >= 1. Off by default.
+    void setUpward (bool on, double maxBoostDb) noexcept { upward = on; maxBoost = std::max (0.0, maxBoostDb); }
 
     void setParams (double thresholdDb, double ratio, double kneeDb, double attackMs, double releaseMs,
-                    double rmsMs = 0.0, bool programDependentRelease = false) noexcept
+                    double rmsMs = 0.0, bool programDependentRelease = false, int styleIn = classic) noexcept
     {
+        const int newStyle = std::clamp (styleIn, (int) classic, (int) punch);
+        if (newStyle != style)
+        {
+            // Carry the current reduction over so a style change doesn't jump.
+            if (newStyle == smooth) yF = ySm = yAvg = yL;
+            else yF = yS = yL;
+            style = newStyle;
+        }
+        if (style == punch) { attackMs *= 2.0; releaseMs *= 0.5; rmsMs = 0.0; }
         thr = thresholdDb;
         slope = 1.0 - 1.0 / std::max (1.0, ratio);
         knee = std::max (0.0, kneeDb);
@@ -34,6 +71,21 @@ public:
         aRFast = msToCoef (releaseMs / 3.0, sampleRate);
         aASlow = msToCoef (attackMs * 15.0 + 50.0, sampleRate);
         aRSlow = msToCoef (releaseMs * 4.0, sampleRate);
+        if (style == punch)
+            holdLen = (int) std::lround (0.012 * sampleRate);
+        else if (style == smooth)
+        {
+            // Feedback slope and time constants scaled by the ratio (see the class comment).
+            const double r = 1.0 / (1.0 - slope);
+            sFb = r - 1.0;
+            knee = std::max (knee, 10.0);
+            aRms = msToCoef (30.0, sampleRate);
+            aA = msToCoef (attackMs * r, sampleRate);
+            aRFast = msToCoef (releaseMs * 0.5, sampleRate);
+            aRSlow = msToCoef (releaseMs * 2.0, sampleRate);
+            aAvg = msToCoef (std::max (300.0, releaseMs * 4.0), sampleRate);
+            aPost = msToCoef (std::clamp (attackMs * 0.3, 0.5, 8.0), sampleRate);
+        }
     }
 
     // Static curve: gain reduction in dB (>= 0) for an input level in dB.
@@ -51,8 +103,16 @@ public:
     // Takes the linear detector input (the stereo-linked peak) and returns the linear gain.
     inline double process (double detector) noexcept
     {
+        if (upward) return processUpward (std::abs (detector));
+        if (style == smooth) return processSmooth (std::abs (detector));
         double level = std::abs (detector);
-        if (aRms > 0.0)
+        if (style == punch)
+        {
+            // Peak hold: a new peak (or the end of the hold) sets the level.
+            if (level >= held || --holdCount <= 0) { held = level; holdCount = holdLen; }
+            level = held;
+        }
+        else if (aRms > 0.0)
         {
             rmsState = undenorm (level * level + (rmsState - level * level) * aRms);
             level = std::sqrt (rmsState * 2.0); // a sine's RMS reads as its peak, so thresholds stay comparable
@@ -78,12 +138,55 @@ public:
     double getLastGain() const noexcept { return lastGain; }
 
 private:
+    // Smooth style: RMS detector, log-domain feedback with an adaptive release.
+    inline double processSmooth (double level) noexcept
+    {
+        rmsState = undenorm (level * level + (rmsState - level * level) * aRms);
+        const double xdb = gainToDb (std::sqrt (rmsState * 2.0), -200.0);
+        // Unit-slope soft-knee curve on the estimated output level, times the feedback slope.
+        const double over = xdb - yF - thr;
+        double u = over > 0.0 ? over : 0.0;
+        if (2.0 * std::abs (over) <= knee) { const double t = over + knee * 0.5; u = t * t / (2.0 * knee); }
+        // Feed-forward curve on the input level: decides the branch and is the release target,
+        // so the release time doesn't stretch when the signal stops.
+        const double ff = staticReduction (xdb);
+        if (ff > yF) yF = aA * yF + (1.0 - aA) * sFb * u;
+        else
+        {
+            // Release speed: fast when the reduction is above its average (a transient), slow at the average.
+            const double d = std::clamp ((yF - yAvg) * 0.5, 0.0, 1.0);
+            const double a = aRSlow + (aRFast - aRSlow) * d;
+            yF = a * yF + (1.0 - a) * ff;
+        }
+        yF = undenorm (yF);
+        yAvg = undenorm (yF + (yAvg - yF) * aAvg);
+        ySm = undenorm (yF + (ySm - yF) * aPost);
+        yL = ySm;
+        lastGain = std::exp (-yL * 0.11512925464970229);
+        return lastGain;
+    }
+
+    // Upward mode: boost (dB) grows as the level falls under the threshold, capped at maxBoost.
+    // A rising level (boost falling) uses the attack time, a falling level the release time.
+    inline double processUpward (double level) noexcept
+    {
+        const double xB = std::min (maxBoost, staticReduction (2.0 * thr - gainToDb (level, -200.0)));
+        yL = xB < yL ? aA * yL + (1.0 - aA) * xB : aR * yL + (1.0 - aR) * xB;
+        yL = undenorm (yL);
+        lastGain = std::exp (yL * 0.11512925464970229);
+        return lastGain;
+    }
+
     double sampleRate = 44100.0;
     double lastGain = 1.0;
     double thr = 0.0, slope = 0.0, knee = 6.0;
     double aA = 0.0, aR = 0.0, aRms = 0.0, aRFast = 0.0, aASlow = 0.0, aRSlow = 0.0;
     bool autoRel = false;
     double yL = 0.0, yF = 0.0, yS = 0.0, rmsState = 0.0;
+    int style = classic;
+    double sFb = 0.0, aAvg = 0.0, aPost = 0.0, ySm = 0.0, yAvg = 0.0; // smooth
+    double held = 0.0; int holdLen = 1, holdCount = 0;                   // punch
+    bool upward = false; double maxBoost = 0.0;                          // upward
 };
 
 // Monotonic-deque sliding-window minimum (O(1) amortised per sample).
