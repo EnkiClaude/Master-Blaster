@@ -95,6 +95,8 @@ struct ChainParams
     bool limOn = true;
     double limGainDb = 0.0, limCeilingDb = -1.0, limReleaseMs = 80.0, lookaheadMs = 2.0;
     bool autoRelease = true, truePeak = true;
+    int limStyle = 0;           // TruePeakLimiter::Style (the plugin's default for new instances is Clean)
+    double limLink = 1.0, limTransients = 0.0;
 
     int dither = 0; // Dither::Mode
     int compare = 0; // 0 processed, 1 level-matched bypass, 2 delta (processed minus level-matched dry)
@@ -440,6 +442,7 @@ private:
         }
         glue.setParams (p.compThreshDb, p.compRatio, p.compKneeDb, p.compAttackMs, p.compReleaseMs, 5.0, p.compAutoRelease);
         limiter.setParams (p.limOn ? p.limCeilingDb : 60.0, p.limReleaseMs, p.autoRelease, p.truePeak);
+        limiter.setCharacter (p.limStyle, p.limLink, p.limTransients);
         dither.setMode (p.dither);
     }
 

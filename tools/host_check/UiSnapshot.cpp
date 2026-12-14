@@ -191,6 +191,20 @@ int main (int argc, char** argv)
     MasterBlasterProcessor proc2;
     proc2.setStateInformation (mb.getData(), (int) mb.getSize());
     check (proc2.getActiveSnapshot() == 1 && proc2.snapshotUsed (0), "snapshots survive a state save/restore");
+    {
+        // A new instance uses the Clean limiter; a session saved before v1.7 (no limStyle) keeps Classic.
+        MasterBlasterProcessor fresh;
+        check (std::lround (fresh.state.getRawParameterValue ("limStyle")->load()) == 1, "new instance: limiter style Clean");
+        juce::MemoryBlock st;
+        fresh.getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        if (auto* e = xml->getChildByAttribute ("id", "limStyle")) xml->removeChildElement (e, true);
+        juce::MemoryBlock old;
+        juce::AudioProcessor::copyXmlToBinary (*xml, old);
+        MasterBlasterProcessor restored;
+        restored.setStateInformation (old.getData(), (int) old.getSize());
+        check (std::lround (restored.state.getRawParameterValue ("limStyle")->load()) == 0, "pre-1.7 session restores with the Classic limiter");
+    }
     proc.setCurrentProgram (0);
     feed (200);
 

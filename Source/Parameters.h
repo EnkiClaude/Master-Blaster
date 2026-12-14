@@ -11,6 +11,15 @@ inline const juce::StringArray lookaheadChoices { "0.5 ms", "1 ms", "2 ms", "3 m
 inline constexpr double lookaheadMs[] { 0.5, 1.0, 2.0, 3.0, 5.0 };
 inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped" };
 inline const juce::StringArray msChoices { "Stereo", "Mid", "Side" };
+inline const juce::StringArray limStyleChoices { "Classic", "Clean", "Punchy", "Loud" };
+
+// Values that sessions and presets saved before a parameter existed must get, so
+// they keep sounding the same (a new instance uses the parameter's default).
+inline const std::map<juce::String, float>& legacyValues()
+{
+    static const std::map<juce::String, float> v { { "limStyle", 0.0f } }; // pre-1.7 limiter = Classic
+    return v;
+}
 
 inline juce::NormalisableRange<float> freqRange (float lo, float hi)
 {
@@ -57,7 +66,8 @@ inline float parseValue (const juce::String& text)
 inline bool isGlobalParam (const juce::String& id)
 {
     static const juce::StringArray globals { "inGain", "limOn", "limGain", "limCeiling", "limRelease", "lookahead",
-                                             "autoRelease", "truePeak", "dither", "targetLufs", "liveMode", "dcFilter" };
+                                             "autoRelease", "truePeak", "dither", "targetLufs", "liveMode", "dcFilter",
+                                             "limStyle", "limLink", "limTransients" };
     return globals.contains (id) || id.startsWith ("match");
 }
 inline juce::String paramIdForCopy (const juce::String& id, int copy)
@@ -181,6 +191,9 @@ inline APVTS::ParameterLayout createLayout()
     bo ("autoRelease", "Auto Release", true);
     bo ("truePeak", "True Peak", true);
     ch ("dither", "Dither", ditherChoices, 0);
+    ch ("limStyle", "Limiter Style", limStyleChoices, 1);
+    fl ("limLink", "Stereo Link", { 0.0f, 100.0f, 1.0f }, 100.0f, "%");
+    fl ("limTransients", "Transients", { 0.0f, 100.0f, 1.0f }, 0.0f, "%");
 
     fl ("targetLufs", "Target Loudness", { -24.0f, -5.0f, 0.1f }, -14.0f, "LUFS");
     bo ("liveMode", "Live Mode", false);
@@ -239,6 +252,7 @@ public:
         limOn = r ("limOn"); limGain = r ("limGain"); limCeiling = r ("limCeiling"); limRelease = r ("limRelease");
         lookahead = r ("lookahead"); autoRelease = r ("autoRelease"); truePeak = r ("truePeak"); dither = r ("dither");
         liveMode = r ("liveMode"); dcFilter = r ("dcFilter");
+        limStyle = r ("limStyle"); limLink = r ("limLink"); limTransients = r ("limTransients");
     }
 
     void read (mb::ChainParams& p) const noexcept
@@ -282,6 +296,8 @@ public:
         p.dither = juce::jlimit (0, 3, (int) std::lround (g (dither)));
         p.liveMode = b (liveMode);
         p.dcFilter = b (dcFilter);
+        p.limStyle = juce::jlimit (0, 3, (int) std::lround (g (limStyle)));
+        p.limLink = g (limLink) * 0.01; p.limTransients = g (limTransients) * 0.01;
     }
 
 private:
@@ -291,7 +307,7 @@ private:
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
-    P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode, dcFilter;
+    P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
     std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {};
@@ -339,7 +355,10 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "dcFilter", "Removes DC offset (a constant shift of the waveform that wastes limiter headroom) just before the limiter. 3 Hz, leave on." },
         { "limRelease", "Limiter release (base time when Auto Release is on)." },
         { "lookahead", "Limiter lookahead. Longer is smoother on transients but adds latency." },
-        { "autoRelease", "Program-dependent limiter release." },
+        { "autoRelease", "Program-dependent limiter release: adapts to the music. Off = the Release knob exactly." },
+        { "limStyle", "Limiter character. Clean: the most transparent, with almost no bass distortion. Punchy: faster recovery and sharper drums. Loud: loudest and densest, with more distortion. Classic: the limiter from Master Blaster 1.6 and earlier." },
+        { "limLink", "How much the left and right channels are limited together. 100 % keeps the stereo image rock steady; lower values are a little louder and wider but the image can shift on one-sided hits." },
+        { "limTransients", "Keeps more of each drum hit's attack by turning it down later and faster. Punchier, but a little more distortion on bass-heavy material. The ceiling is still guaranteed." },
         { "truePeak", "Detect inter-sample (true) peaks with 16x interpolation." },
         { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither." },
         { "liveMode", "Live mode: lowest latency (about 0.5 ms) for tracking or performing through the master bus. Uses a sample-peak limiter (inter-sample peaks aren't caught) and turns off oversampling. Switch it off before exporting." },

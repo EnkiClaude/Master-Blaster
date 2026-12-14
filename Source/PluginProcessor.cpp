@@ -173,8 +173,11 @@ void MasterBlasterProcessor::setStateInformation (const void* data, int sizeInBy
                 if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
                 {
                     const auto child = tree.getChildWithProperty ("id", rp->getParameterID());
-                    if (! child.isValid() || ! child.hasProperty ("value")) continue;
-                    const float norm = rp->convertTo0to1 ((float) child.getProperty ("value"));
+                    float plain;
+                    if (child.isValid() && child.hasProperty ("value")) plain = (float) child.getProperty ("value");
+                    else if (auto it = mbp::legacyValues().find (rp->getParameterID()); it != mbp::legacyValues().end()) plain = it->second; // saved before this parameter existed
+                    else continue;
+                    const float norm = rp->convertTo0to1 (plain);
                     if (std::abs (norm - rp->getValue()) > 1.0e-6f) rp->setValueNotifyingHost (norm);
                 }
             undoManager.clearUndoHistory();
@@ -330,6 +333,7 @@ bool MasterBlasterProcessor::loadUserPreset (const juce::File& file)
     std::map<juce::String, float> values;
     for (auto* e : xml->getChildWithTagNameIterator ("Param"))
         values[e->getStringAttribute ("id")] = (float) e->getDoubleAttribute ("value");
+    for (const auto& [id, v] : mbp::legacyValues()) values.emplace (id, v); // presets saved before a parameter existed
     applyValues (values, true);
     setChainOrder (xml->hasAttribute ("chainOrder") ? orderFromString (xml->getStringAttribute ("chainOrder")) : defaultChainOrder());
     currentPresetName = xml->getStringAttribute ("name", file.getFileNameWithoutExtension());

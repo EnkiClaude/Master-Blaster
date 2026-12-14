@@ -883,6 +883,142 @@ static void testCleanDriveAndRobustness()
     }
 }
 
+// v1.7 limiter: styles, stereo link and transients.
+static double limiterThdPct (int style, double f, double driveDb, double fs = 48000.0)
+{
+    TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+    lim.setParams (-1.0, 80.0, true, true); lim.setCharacter (style, 1.0, 0.0);
+    const int skip = (int) fs, N = (int) fs * 2;
+    const double a = dbToGain (-1.0 + driveDb);
+    double re[11] {}, im[11] {};
+    for (int i = 0; i < skip + N; ++i)
+    {
+        double l = a * std::sin (2 * kPi * f / fs * i), r = l;
+        lim.process (l, r);
+        if (i >= skip)
+            for (int k = 1; k <= 10; ++k) { const double w = 2 * kPi * k * f / fs * i; re[k] += l * std::cos (w); im[k] += l * std::sin (w); }
+    }
+    double h = 0; for (int k = 2; k <= 10; ++k) h += re[k] * re[k] + im[k] * im[k];
+    return 100.0 * std::sqrt (h / (re[1] * re[1] + im[1] * im[1]));
+}
+
+static void testLimiterStyles()
+{
+    const double fs = 44100.0, ceil = dbToGain (-1.0);
+    const char* names[] = { "Classic", "Clean", "Punchy", "Loud" };
+
+    // 1) The ceiling holds for every style, link and transients setting (independent 16x check).
+    double worstTp = -100.0, worstSp = -100.0;
+    for (int style = 0; style < 4; ++style)
+        for (double link : { 1.0, 0.5, 0.0 })
+            for (double trans : { 0.0, 1.0 })
+            {
+                TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+                lim.setParams (-1.0, 50.0, true, true); lim.setCharacter (style, link, trans);
+                std::mt19937 rng (99);
+                std::normal_distribution<double> nd (0.0, 0.5);
+                Svf bl1, bl2, br1, br2;
+                for (auto* f : { &bl1, &bl2, &br1, &br2 }) f->setup (Svf::Type::lowpass, 16000.0, 0.7071, 0.0, fs);
+                std::vector<double> outL, outR;
+                for (int i = 0; i < (int) fs; ++i)
+                {
+                    double l = bl2.process (bl1.process (nd (rng))) + 0.8 * std::sin (2 * kPi * 11025.0 / fs * i + 0.785);
+                    double r = 0.6 * br2.process (br1.process (nd (rng))) + 1.5 * std::sin (2 * kPi * 50.0 / fs * i);
+                    if (i % 7000 == 0) { l = 8.0; r = -0.3; }
+                    if (i % 7000 == 3500) { l = 0.2; r = 6.0; }
+                    lim.process (l, r);
+                    outL.push_back (l); outR.push_back (r);
+                    worstSp = std::max ({ worstSp, gainToDb (std::abs (l)), gainToDb (std::abs (r)) });
+                }
+                worstTp = std::max (worstTp, gainToDb (std::max (truePeak16x (outL), truePeak16x (outR))));
+            }
+    check (worstSp <= -1.0 + 1e-9, "limiter styles x link x transients: sample peak <= ceiling (dBFS)", worstSp);
+    check (worstTp <= -1.0 + 0.01, "limiter styles x link x transients: true peak (16x check) <= ceiling (dBTP)", worstTp);
+
+    // 2) Changing style, link and transients while limiting: ceiling holds, output finite.
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0); lim.setParams (-1.0, 50.0, true, true);
+        std::mt19937 rng (7); std::uniform_real_distribution<double> u (0.0, 1.0); std::normal_distribution<double> nd (0.0, 0.7);
+        double pk = 0.0; bool finite = true;
+        for (int i = 0; i < (int) fs * 2; ++i)
+        {
+            if (i % 1500 == 0) lim.setCharacter ((int) (u (rng) * 4), u (rng) < 0.3 ? 1.0 : u (rng), u (rng) < 0.3 ? 0.0 : u (rng));
+            double l = nd (rng) + std::sin (2 * kPi * 45.0 / fs * i), r = nd (rng);
+            lim.process (l, r);
+            finite = finite && std::isfinite (l) && std::isfinite (r);
+            pk = std::max ({ pk, std::abs (l), std::abs (r) });
+        }
+        check (finite && pk <= ceil + 1e-9, "limiter: changing style/link/transients while limiting keeps the ceiling (dBFS)", gainToDb (pk));
+    }
+
+    // 3) Bass distortion: Clean and Punchy hold the gain steady through a bass note.
+    double thd[4];
+    for (int style = 0; style < 4; ++style) thd[style] = limiterThdPct (style, 40.0, 6.0);
+    std::printf ("       40 Hz sine, 6 dB GR, Auto Rel: THD Classic %.3f %%, Clean %.4f %%, Punchy %.4f %%, Loud %.3f %%\n",
+                 thd[0], thd[1], thd[2], thd[3]);
+    check (thd[1] < 0.01 && thd[1] < thd[0] * 0.05, "Clean: 40 Hz THD at 6 dB GR far below Classic (%)", thd[1]);
+    check (thd[2] < 0.05, "Punchy: 40 Hz THD at 6 dB GR (%)", thd[2]);
+
+    // 4) Stereo link: a left-only hit turns the right channel down when linked, not when unlinked.
+    for (double link : { 1.0, 0.0 })
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+        lim.setParams (-1.0, 50.0, true, true); lim.setCharacter (1, link, 0.0);
+        double minR = 1.0;
+        for (int i = 0; i < 4000; ++i)
+        {
+            double l = (i >= 1000 && i < 1100) ? 4.0 * std::sin (2 * kPi * 1000.0 / fs * i) : 0.0, r = 0.5;
+            lim.process (l, r);
+            if (i > lim.getLatency()) minR = std::min (minR, r);
+        }
+        const double grR = -gainToDb (minR / 0.5);
+        if (link == 1.0) check (grR > 10.0, "Stereo Link 100 %: right channel follows the left's reduction (dB)", grR);
+        else check (grR < 0.01, "Stereo Link 0 %: right channel untouched by a left-only hit (dB)", grR);
+    }
+
+    // 5) Transients: more of each hit's attack gets through (the gain falls later).
+    double attack[2];
+    for (int k = 0; k < 2; ++k)
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (5.0);
+        lim.setParams (-1.0, 50.0, true, true); lim.setCharacter (1, 1.0, k == 0 ? 0.0 : 1.0);
+        // Hits that rise over ~4 ms to well over the ceiling: measure the output energy of the rise.
+        double e = 0.0;
+        const int lat = lim.getLatency();
+        for (int i = 0; i < (int) fs; ++i)
+        {
+            const int ph = i % 11025;
+            const double env = ph < 176 ? ph / 176.0 : std::exp (-(ph - 176) / 2000.0);
+            double l = 3.0 * env * std::sin (2 * kPi * 80.0 / fs * ph), r = l;
+            lim.process (l, r);
+            const int src = (i - lat) % 11025;
+            if (i >= lat && src < 150 && i > 11025) e += l * l;
+        }
+        attack[k] = e;
+    }
+    const double gainDb = 10.0 * std::log10 (attack[1] / attack[0]);
+    check (gainDb > 1.0, "Transients 100 %: more of the attack before a hit gets through (dB)", gainDb);
+
+    // 6) Loudness at the same drive on music-like material (information only).
+    for (int style = 0; style < 4; ++style)
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+        lim.setParams (-1.0, 80.0, true, true); lim.setCharacter (style, 1.0, 0.0);
+        std::mt19937 rng (5); std::normal_distribution<double> nd (0.0, 1.0);
+        double lp = 0.0, e = 0.0; int n = 0;
+        for (int i = 0; i < (int) fs * 4; ++i)
+        {
+            lp = 0.9 * lp + 0.1 * nd (rng);
+            const int ph = i % 22050;
+            const double kick = ph < 4000 ? 2.5 * std::exp (-ph / 900.0) * std::sin (2 * kPi * 55.0 / fs * ph) : 0.0;
+            double l = 0.8 * lp + kick + 0.6 * std::sin (2 * kPi * 41.0 / fs * i), r = l;
+            lim.process (l, r);
+            if (i > (int) fs) { e += l * l; ++n; }
+        }
+        std::printf ("       music-like test, same drive: %-11s output %.2f dB RMS\n", names[style], gainToDb (std::sqrt (e / n)));
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -903,6 +1039,7 @@ int main()
     testCopiesListenLive();
     testAutoMatchLogic();
     testCleanDriveAndRobustness();
+    testLimiterStyles();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

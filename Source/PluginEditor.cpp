@@ -1203,7 +1203,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
       dyn (p.state, "Dynamic EQ", "dynOn", 5),
       glue (p.state, "Glue Comp", "compOn", 5),
       clip (p.state, "Clipper", "clipOn", 2),
-      lim (p.state, "Limiter", "limOn", 4),
+      lim (p.state, "Limiter", "limOn", 6),
       analyzer (p),
       meters (p),
       chainStrip (p)
@@ -1290,6 +1290,9 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     lim.addKnob ("limGain", "Drive");
     lim.addKnob ("limCeiling", "Ceiling");
     lim.addKnob ("limRelease", "Release");
+    lim.addKnob ("limLink", "Link");
+    lim.addKnob ("limTransients", "Transients");
+    lim.addChoice ("limStyle", "Style");
     lim.addChoice ("lookahead", "Lookahead");
     lim.addToggle ("autoRelease", "Auto Rel");
     lim.addToggle ("truePeak", "True Peak");
