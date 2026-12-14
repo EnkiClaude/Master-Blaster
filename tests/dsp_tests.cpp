@@ -1104,6 +1104,117 @@ static void testStreamingPreview()
     }
 }
 
+// Per-band stereo width (Stereo module) and Safe Width.
+static void testPerBandWidth()
+{
+    const double fs = 48000.0;
+    auto stereoOnly = [] { auto p = allOff(); p.stereoOn = true; p.monoBassOn = false; return p; };
+    // Amplitude of the output's side (or mid) at `freq` for a side-only (or mid-only) sine input.
+    auto level = [&] (const ChainParams& p, double freq, bool sideIn, bool sideOut)
+    {
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs, skip = n / 2;
+        runChain (c, [&] (int i, double& l, double& r) { const double x = 0.25 * std::sin (2 * kPi * freq / fs * i); l = x; r = sideIn ? -x : x; }, n, L, R, skip);
+        double sc = 0, ss = 0;
+        const size_t len = (size_t) (n - skip); // whole number of cycles for every test frequency
+        for (size_t i = 0; i < len; ++i)
+        {
+            const double y = sideOut ? 0.5 * (L[i] - R[i]) : 0.5 * (L[i] + R[i]);
+            const double ph = 2 * kPi * freq / fs * (double) (i + (size_t) skip);
+            sc += y * std::cos (ph); ss += y * std::sin (ph);
+        }
+        return gainToDb (2.0 * std::hypot (sc, ss) / (double) len / 0.25, -300.0);
+    };
+    const double freqs[] { 40.0, 150.0, 250.0, 600.0, 2000.0, 4000.0, 7000.0, 15000.0 };
+
+    // 1) Band split forced on (a width a hair off 100 %): side and mid both stay flat.
+    {
+        auto p = stereoOnly(); p.bandWidth = { 1.0, 1.0, 1.0 + 1e-9 };
+        double worstS = 0, worstM = 0;
+        for (double f : freqs)
+        {
+            worstS = std::max (worstS, std::abs (level (p, f, true, true)));
+            worstM = std::max (worstM, std::abs (level (p, f, false, false)));
+        }
+        check (worstS < 0.01, "per-band width: bands at 100 % sum flat, side 40 Hz-15 kHz (worst dB)", worstS);
+        check (worstM < 0.01, "per-band width: mid stays flat through the matching allpass (worst dB)", worstM);
+        // All three bands at 150 % = the overall Width at 150 %.
+        p.bandWidth = { 1.5, 1.5, 1.5 };
+        double worst150 = 0;
+        for (double f : freqs) worst150 = std::max (worst150, std::abs (level (p, f, true, true) - gainToDb (1.5)));
+        check (worst150 < 0.01, "per-band width: all bands at 150 % = +3.52 dB side, flat (worst error dB)", worst150);
+    }
+    // 2) Low Width 0 %: the lows go mono, the highs keep their width, the mid is untouched.
+    {
+        auto p = stereoOnly(); p.bandWidth = { 0.0, 1.0, 1.0 };
+        const double s60 = level (p, 60.0, true, true), s8k = level (p, 8000.0, true, true), m60 = level (p, 60.0, false, false);
+        check (s60 < -40.0, "Low Width 0 %: 60 Hz side removed (dB)", s60);
+        check (std::abs (s8k) < 0.05, "Low Width 0 %: 8 kHz side unchanged (dB)", s8k);
+        check (std::abs (m60) < 0.01, "Low Width 0 %: 60 Hz mid unchanged (dB)", m60);
+        p.bandWidth = { 1.0, 1.0, 2.0 };
+        const double h12k = level (p, 12000.0, true, true), h100 = level (p, 100.0, true, true);
+        check (std::abs (h12k - gainToDb (2.0)) < 0.05 && std::abs (h100) < 0.1, "High Width 200 %: +6 dB side at 12 kHz, 100 Hz unchanged (12k dB)", h12k);
+    }
+    // 3) Safe Width: decorrelated noise at 200 % width.
+    auto corrRun = [&] (bool safe, double inCorr, double& worstWin, std::vector<double>* outL = nullptr)
+    {
+        auto p = stereoOnly(); p.width = 2.0; p.safeWidth = safe;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::mt19937 rng (5); std::normal_distribution<double> nd (0.0, 0.1);
+        const double a = std::sqrt (std::max (0.0, inCorr)), b = std::sqrt (1.0 - std::max (0.0, inCorr));
+        std::vector<double> L, R;
+        const int n = (int) fs * 4, skip = (int) fs;
+        runChain (c, [&] (int i, double& l, double& r)
+        {
+            // The level jumps by 10 dB every 0.5 s, so the detector has to follow.
+            const double env = (i / 24000) % 2 ? 1.0 : 0.3;
+            const double common = nd (rng);
+            l = env * (a * common + b * nd (rng)); r = env * (a * common + b * nd (rng));
+        }, n, L, R, skip);
+        double xy = 0, xx = 0, yy = 0; worstWin = 1.0;
+        for (size_t i = 0; i < L.size(); ++i)
+        {
+            xy += L[i] * R[i]; xx += L[i] * L[i]; yy += R[i] * R[i];
+            if ((i + 1) % 4800 == 0) { worstWin = std::min (worstWin, xy / std::sqrt (xx * yy + 1e-30)); xy = xx = yy = 0; }
+        }
+        if (outL) *outL = L;
+    };
+    {
+        double wOff, wOn;
+        corrRun (false, 0.0, wOff); corrRun (true, 0.0, wOn);
+        check (wOff < -0.5, "Safe Width off: 200 % width on decorrelated noise, worst 100 ms correlation", wOff);
+        check (wOn > -0.05, "Safe Width on: worst 100 ms correlation stays >= ~0", wOn);
+        // A mono-safe widening (input correlation 0.8, still positive at 200 %) is left untouched.
+        std::vector<double> a, b; double w1, w2;
+        corrRun (false, 0.8, w1, &a); corrRun (true, 0.8, w2, &b);
+        double diff = 0; for (size_t i = 0; i < a.size(); ++i) diff = std::max (diff, std::abs (a[i] - b[i]));
+        check (diff < 1e-12, "Safe Width leaves a mono-safe widening alone (max sample difference)", diff);
+    }
+    // 4) Defaults are bit-exact: band widths moved away and back (and Safe Width on then off)
+    //    return to exactly the default output.
+    {
+        auto p = allOff(); p.stereoOn = true; // stock Stereo defaults (Width 100 %, Mono Bass on); limiter off so no other state lingers
+        MasterChain ref, mod;
+        ref.setParams (p); ref.prepare (fs); mod.setParams (p); mod.prepare (fs);
+        std::mt19937 rng (3); std::normal_distribution<double> nd (0.0, 0.2);
+        std::vector<double> L (256), R (256), L2 (256), R2 (256);
+        double err = 0;
+        for (int done = 0, blk = 0; done < (int) fs * 3; done += 256, ++blk)
+        {
+            auto q = p;
+            if (done < (int) fs) { q.bandWidth = { 0.5, 1.3, 1.8 }; q.safeWidth = true; }
+            mod.setParams (q);
+            for (int i = 0; i < 256; ++i) { L[(size_t) i] = nd (rng); R[(size_t) i] = 0.5 * L[(size_t) i] + nd (rng); }
+            L2 = L; R2 = R;
+            ref.process (L.data(), R.data(), 256); mod.process (L2.data(), R2.data(), 256);
+            if (done > (int) fs * 2)
+                for (int i = 0; i < 256; ++i) err = std::max ({ err, std::abs (L[(size_t) i] - L2[(size_t) i]), std::abs (R[(size_t) i] - R2[(size_t) i]) });
+        }
+        check (err == 0.0, "per-band width back at 100 % and Safe Width off: bit-exact default output", err);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -1126,6 +1237,7 @@ int main()
     testCleanDriveAndRobustness();
     testLimiterStyles();
     testStreamingPreview();
+    testPerBandWidth();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

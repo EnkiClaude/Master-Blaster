@@ -132,6 +132,10 @@ inline APVTS::ParameterLayout createLayout()
     fl ("width", "Stereo Width", { 0.0f, 200.0f, 0.1f }, 100.0f, "%");
     bo ("monoBassOn", "Mono Bass On", true);
     fl ("monoBassHz", "Mono Bass Freq", freqRange (20.0f, 300.0f), 120.0f, "Hz");
+    fl ("lowWidth", "Low Width", { 0.0f, 200.0f, 0.1f }, 100.0f, "%");
+    fl ("midWidth", "Mid Width", { 0.0f, 200.0f, 0.1f }, 100.0f, "%");
+    fl ("highWidth", "High Width", { 0.0f, 200.0f, 0.1f }, 100.0f, "%");
+    bo ("safeWidth", "Safe Width", false);
 
     bo ("mbOn", "Multiband On", false);
     fl ("xoverLow", "Crossover Low", freqRange (40.0f, 600.0f), 150.0f, "Hz");
@@ -236,6 +240,7 @@ public:
         for (int i = 0; i < mb::MatchEq::kBands; ++i) matchGain[(size_t) i] = r ("match" + juce::String (i));
         compAutoRel = r ("compAutoRel"); compAutoMakeup = r ("compAutoMakeup");
         stereoOn = r ("stereoOn"); width = r ("width"); monoBassOn = r ("monoBassOn"); monoBassHz = r ("monoBassHz");
+        lowWidth = r ("lowWidth"); midWidth = r ("midWidth"); highWidth = r ("highWidth"); safeWidth = r ("safeWidth");
         mbOn = r ("mbOn"); xoverLow = r ("xoverLow"); xoverHigh = r ("xoverHigh");
         for (int b = 0; b < 3; ++b)
         {
@@ -277,6 +282,7 @@ public:
         for (size_t i = 0; i < (size_t) mb::MatchEq::kBands; ++i) p.matchGainsDb[i] = g (matchGain[i]);
         p.compAutoRelease = b (compAutoRel); p.compAutoMakeup = b (compAutoMakeup);
         p.stereoOn = b (stereoOn); p.width = g (width) * 0.01; p.monoBassOn = b (monoBassOn); p.monoBassHz = g (monoBassHz);
+        p.bandWidth = { g (lowWidth) * 0.01, g (midWidth) * 0.01, g (highWidth) * 0.01 }; p.safeWidth = b (safeWidth);
         p.mbOn = b (mbOn); p.xoverLowHz = g (xoverLow); p.xoverHighHz = g (xoverHigh);
         for (size_t i = 0; i < 3; ++i)
         {
@@ -308,6 +314,7 @@ private:
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
     P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients;
+    P lowWidth, midWidth, highWidth, safeWidth;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
     std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {};
@@ -333,6 +340,10 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "stereoOn", "Stereo section on/off." }, { "width", "Side-channel level. 100 % = unchanged, 0 % = mono." },
         { "monoBassOn", "Make everything below the Mono Below frequency mono (phase-coherent LR4 split)." },
         { "monoBassHz", "Below this frequency the signal is made mono." },
+        { "lowWidth", "Stereo width of the lows (below 250 Hz). 100 % = unchanged, 0 % = mono, 200 % = twice as wide. Only the sides change: the mono sound is untouched." },
+        { "midWidth", "Stereo width of the mids (250 Hz - 4 kHz). 100 % = unchanged, 0 % = mono, 200 % = twice as wide." },
+        { "highWidth", "Stereo width of the highs (above 4 kHz). 100 % = unchanged, 0 % = mono, 200 % = twice as wide. Widening the highs adds air without smearing the bass." },
+        { "safeWidth", "Safe Width: automatically holds back the extra width whenever it would make the mix sound hollow or cancel in mono (correlation below 0). Never narrows the original." },
         { "mbOn", "Three-band compressor on/off." }, { "mbMode", "Compress both channels linked (Stereo), only the centre (Mid) or only the sides (Side)." },
         { "xoverLow", "Low/mid crossover frequency." }, { "xoverHigh", "Mid/high crossover frequency." },
         { "mbAttack", "Multiband attack time." }, { "mbRelease", "Multiband release time." },
