@@ -223,6 +223,7 @@ void Panel::setCopy (int copy)
         powerAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (state, mbp::paramIdForCopy (powerId, copy), *power);
     }
     build();
+    if (headerToggleId.isNotEmpty()) setHeaderToggle (headerToggleId, headerToggleLabel, headerW);
     repaint();
 }
 
@@ -232,6 +233,14 @@ void Panel::setHeaderComponent (std::unique_ptr<Component> c, int width)
     headerW = width;
     addAndMakeVisible (*header);
     updateDim();
+}
+
+void Panel::setHeaderToggle (const String& id, const String& label, int width)
+{
+    if (header) removeChildComponent (header.get());
+    headerToggleId = id; headerToggleLabel = label;
+    setHeaderComponent (std::make_unique<Toggle> (state, mbp::paramIdForCopy (id, shownCopy), label), width);
+    resized();
 }
 
 int Panel::preferredHeight() const
@@ -267,7 +276,7 @@ void Panel::paintOverChildren (Graphics& g)
 void Panel::resized()
 {
     if (power) power->setBounds (getWidth() - pad - 40, 6, 40, 18);
-    if (header) header->setBounds (getWidth() - pad - 48 - headerW, 5, headerW, 20);
+    if (header) header->setBounds (getWidth() - pad - 48 - headerW, headerToggleId.isNotEmpty() ? 6 : 5, headerW, headerToggleId.isNotEmpty() ? 18 : 20);
     for (size_t i = 0; i < items.size(); ++i)
     {
         const int c = (int) i % columns, row = (int) i / columns;
@@ -1197,7 +1206,7 @@ void MeterPanel::resized()
 MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     : AudioProcessorEditor (p), proc (p),
       eq (p.state, "Input / EQ", "eqOn", 8),
-      stereo (p.state, "Stereo", "stereoOn", 2),
+      stereo (p.state, "Stereo", "stereoOn", 3),
       sat (p.state, "Saturate", "satOn", 2),
       mb (p.state, "Multiband", "mbOn", 7),
       dyn (p.state, "Dynamic EQ", "dynOn", 5),
@@ -1226,9 +1235,13 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     eq.addSpacer();
     eq.addKnob ("highShelfDb", "Air");
 
+    stereo.addKnob ("lowWidth", "Low Width");
+    stereo.addKnob ("midWidth", "Mid Width");
+    stereo.addKnob ("highWidth", "High Width");
     stereo.addKnob ("width", "Width");
     stereo.addToggle ("monoBassOn", "Mono Bass");
     stereo.addKnob ("monoBassHz", "Mono Below");
+    stereo.setHeaderToggle ("safeWidth", "Safe Width", 76);
 
     sat.addKnob ("satDrive", "Drive");
     sat.addKnob ("satWarmth", "Warmth");
@@ -1353,7 +1366,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     addMouseListener (this, true); // every click starts a new undo step
 
     // Rows: [EQ | Limiter] [Multiband | Glue] [Dynamic EQ | Stereo | Saturate] [Analyzer], meters on the right.
-    leftW = jmax (eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth());
+    leftW = std::max ({ eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth(),
+                       dyn.preferredWidth() + stereo.preferredWidth() + sat.preferredWidth() + clip.preferredWidth() + 3 * gap });
     rowH = std::max ({ eq.preferredHeight(), lim.preferredHeight(), mb.preferredHeight(), glue.preferredHeight(), dyn.preferredHeight() });
     baseW = gap + leftW + gap + metersW + gap;
     baseH = headerH + chainH + gap + 3 * (rowH + gap) + analyzerH + gap;
