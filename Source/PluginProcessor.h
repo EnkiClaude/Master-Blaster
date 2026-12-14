@@ -3,6 +3,7 @@
 #include "Parameters.h"
 #include "Presets.h"
 #include "dsp/AutoMatch.h"
+#include "dsp/Streaming.h"
 
 class MasterBlasterProcessor;
 
@@ -110,6 +111,11 @@ public:
     std::atomic<int> compare { compareOff };
     enum Monitor { monitorStereo = 0, monitorMono, monitorSide };
     std::atomic<int> monitor { monitorStereo };
+    // Streaming preview: mb::streaming::Platform (0 = off). Applies that service's playback
+    // gain to the output so you hear the master as its listeners will. Monitoring only,
+    // like the buttons above: never saved in the session or presets, not automatable.
+    std::atomic<int> preview { mb::streaming::off };
+    std::atomic<float> previewGainDb { 0.0f }; // the gain currently aimed at (for the display)
 
     // Loudness history for the graph: one short-term and one momentary value per 100 ms, last 60 s.
     static constexpr int historySize = 600;
@@ -169,6 +175,8 @@ private:
     std::vector<float> scopeL = std::vector<float> ((size_t) scopeSize, 0.0f), scopeR = std::vector<float> ((size_t) scopeSize, 0.0f);
     std::atomic<uint32_t> scopeWrite { 0 };
     long long lastLoudnessBlock = 0;
+    double previewHeldDb = 0.0; // last preview gain from a valid measurement (kept across a meter Reset)
+    int previewHeldPlatform = 0;
 
     mbp::ParamReader reader, reader2;
     mb::ChainParams params2;

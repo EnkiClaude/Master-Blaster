@@ -1,6 +1,7 @@
 // Numerical tests for the Master Blaster DSP core. They don't need JUCE.
 #include "../Source/dsp/MasterChain.h"
 #include "../Source/dsp/AutoMatch.h"
+#include "../Source/dsp/Streaming.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -883,6 +884,90 @@ static void testCleanDriveAndRobustness()
     }
 }
 
+static void testStreamingPreview()
+{
+    namespace st = mb::streaming;
+    auto near = [] (double a, double b) { return std::abs (a - b) < 1e-9; };
+    // 1) Gain per platform. A loud master: -9 LUFS, -1 dBTP.
+    check (near (st::normalisationGainDb (st::spotify, -9.0, -1.0), -5.0), "Spotify, -9 LUFS: turned down 5 dB", st::normalisationGainDb (st::spotify, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::apple, -9.0, -1.0), -7.0), "Apple (-16), -9 LUFS: turned down 7 dB", st::normalisationGainDb (st::apple, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::youtube, -9.0, -1.0), -5.0), "YouTube, -9 LUFS: -5 dB", st::normalisationGainDb (st::youtube, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::amazon, -9.0, -1.0), -5.0), "Amazon, -9 LUFS: -5 dB", st::normalisationGainDb (st::amazon, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::tidal, -9.0, -1.0), -5.0), "Tidal, -9 LUFS: -5 dB", st::normalisationGainDb (st::tidal, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::deezer, -9.0, -1.0), -6.0), "Deezer (-15), -9 LUFS: -6 dB", st::normalisationGainDb (st::deezer, -9.0, -1.0));
+    // A quiet master: -20 LUFS. Spotify raises it only as far as -1 dBTP allows.
+    check (near (st::normalisationGainDb (st::spotify, -20.0, -10.0), 6.0), "Spotify, -20 LUFS / -10 dBTP: +6 dB (full)", st::normalisationGainDb (st::spotify, -20.0, -10.0));
+    check (near (st::normalisationGainDb (st::spotify, -20.0, -4.0), 3.0), "Spotify, -20 LUFS / -4 dBTP: +3 dB (peak-limited)", st::normalisationGainDb (st::spotify, -20.0, -4.0));
+    check (near (st::normalisationGainDb (st::spotify, -20.0, 0.5), 0.0), "Spotify, -20 LUFS / +0.5 dBTP: not raised", st::normalisationGainDb (st::spotify, -20.0, 0.5));
+    check (near (st::normalisationGainDb (st::apple, -20.0, -6.0), 4.0), "Apple, -20 LUFS / -6 dBTP: +4 dB", st::normalisationGainDb (st::apple, -20.0, -6.0));
+    check (near (st::normalisationGainDb (st::youtube, -20.0, -10.0), 0.0), "YouTube, -20 LUFS: never turned up", st::normalisationGainDb (st::youtube, -20.0, -10.0));
+    check (near (st::normalisationGainDb (st::deezer, -20.0, -10.0), 0.0), "Deezer, -20 LUFS: never turned up", st::normalisationGainDb (st::deezer, -20.0, -10.0));
+    check (near (st::normalisationGainDb (st::spotify, -14.0, -1.0), 0.0), "Spotify, exactly -14 LUFS: 0 dB", st::normalisationGainDb (st::spotify, -14.0, -1.0));
+    check (near (st::normalisationGainDb (st::spotify, -150.0, -150.0), 0.0) && near (st::normalisationGainDb (st::off, -9.0, -1.0), 0.0)
+               && near (st::normalisationGainDb (99, -9.0, -1.0), 0.0),
+           "nothing measured / preview off / bad index: 0 dB", 0.0);
+
+    const double fs = 48000.0;
+    std::mt19937 rng (21); std::normal_distribution<double> nd (0.0, 0.2);
+    std::vector<double> srcL ((size_t) fs * 3), srcR (srcL.size());
+    for (size_t i = 0; i < srcL.size(); ++i) { srcL[i] = nd (rng); srcR[i] = nd (rng); }
+    auto gen = [&] (int i, double& l, double& r) { l = srcL[(size_t) i]; r = srcR[(size_t) i]; };
+
+    // 2) Preview off is bit-exact: the default chain with previewGainDb = 0, and a chain whose
+    //    preview was on and then switched off (once the fade has finished, ~2 s), match one that never used it.
+    {
+        MasterChain a, b; ChainParams p;
+        a.setParams (p); a.prepare (fs);
+        auto pb = p; pb.previewGainDb = -8.0;
+        b.setParams (pb); b.prepare (fs);
+        std::vector<double> La, Ra, Lb, Rb, tmpL (256), tmpR (256);
+        // b: half a second with the preview on, then off.
+        int done = 0;
+        for (; done + 256 <= (int) srcL.size(); done += 256)
+        {
+            for (int i = 0; i < 256; ++i) { gen (done + i, tmpL[(size_t) i], tmpR[(size_t) i]); }
+            if (done == (int) fs / 2 - ((int) fs / 2) % 256) b.setParams (p);
+            b.process (tmpL.data(), tmpR.data(), 256);
+            for (int i = 0; i < 256; ++i) { Lb.push_back (tmpL[(size_t) i]); Rb.push_back (tmpR[(size_t) i]); }
+        }
+        runChain (a, gen, done, La, Ra);
+        double err = 0.0;
+        for (size_t i = (size_t) fs * 5 / 2; i < La.size(); ++i) err = std::max ({ err, std::abs (La[i] - Lb[i]), std::abs (Ra[i] - Rb[i]) });
+        check (err == 0.0, "preview switched off: output bit-exact vs never used (max diff)", err);
+        double errNull = 0.0;
+        MasterChain c; auto q = allOff(); c.setParams (q); c.prepare (fs);
+        std::vector<double> Lc, Rc; runChain (c, gen, 24000, Lc, Rc);
+        const int lat = c.getLatencySamples();
+        for (size_t i = (size_t) lat; i < Lc.size(); ++i) errNull = std::max (errNull, std::abs (Lc[i] - srcL[i - (size_t) lat]));
+        check (errNull == 0.0, "preview off, all modules off: bit-exact delayed input", errNull);
+    }
+    // 3) Preview on: the output is the processed signal scaled by the gain; meters unaffected; smooth change.
+    {
+        MasterChain a, b; auto p = allOff();
+        a.setParams (p); a.prepare (fs);
+        auto pb = p; pb.previewGainDb = -6.0;
+        b.setParams (pb); b.prepare (fs);
+        std::vector<double> La, Ra, Lb, Rb;
+        runChain (a, gen, (int) fs * 2, La, Ra, (int) fs);
+        runChain (b, gen, (int) fs * 2, Lb, Rb, (int) fs);
+        const double diff = rmsDb (Lb) - rmsDb (La);
+        check (std::abs (diff + 6.0) < 1e-6, "preview -6 dB: output level change (dB)", diff);
+        check (a.getMeters().integrated == b.getMeters().integrated && a.getMeters().truePeakMaxDb == b.getMeters().truePeakMaxDb,
+               "preview does not change the loudness / true-peak meters (LUFS)", b.getMeters().integrated);
+        // Switch -6 dB -> 0 dB on a DC-like constant: the largest per-sample step in gain is small (no click).
+        MasterChain c; c.setParams (pb); c.prepare (fs);
+        std::vector<double> Lc, Rc;
+        runChain (c, [] (int, double& l, double& r) { l = r = 0.5; }, 9600, Lc, Rc);
+        c.setParams (p);
+        Lc.clear(); Rc.clear();
+        runChain (c, [] (int, double& l, double& r) { l = r = 0.5; }, 24000, Lc, Rc);
+        double step = 0.0; for (size_t i = 1; i < Lc.size(); ++i) step = std::max (step, std::abs (Lc[i] - Lc[i - 1]));
+        const double t90 = [&] { for (size_t i = 0; i < Lc.size(); ++i) if (Lc[i] > 0.5 * dbToGain (-0.6)) return 1000.0 * i / fs; return -1.0; }();
+        check (step < 0.5 * 1e-3, "preview gain change is smoothed: largest sample step (of 0.5)", step);
+        check (t90 > 50.0 && t90 < 400.0, "preview fade reaches -0.6 dB of the new gain in (ms)", t90);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -903,6 +988,7 @@ int main()
     testCopiesListenLive();
     testAutoMatchLogic();
     testCleanDriveAndRobustness();
+    testStreamingPreview();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }
