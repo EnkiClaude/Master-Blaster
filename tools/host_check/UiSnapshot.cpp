@@ -191,8 +191,38 @@ int main (int argc, char** argv)
     MasterBlasterProcessor proc2;
     proc2.setStateInformation (mb.getData(), (int) mb.getSize());
     check (proc2.getActiveSnapshot() == 1 && proc2.snapshotUsed (0), "snapshots survive a state save/restore");
+    {
+        // A new instance uses the Clean limiter; a session saved before v1.7 (no limStyle) keeps Classic.
+        MasterBlasterProcessor fresh;
+        check (std::lround (fresh.state.getRawParameterValue ("limStyle")->load()) == 1, "new instance: limiter style Clean");
+        juce::MemoryBlock st;
+        fresh.getStateInformation (st);
+        auto xml = juce::AudioProcessor::getXmlFromBinary (st.getData(), (int) st.getSize());
+        if (auto* e = xml->getChildByAttribute ("id", "limStyle")) xml->removeChildElement (e, true);
+        juce::MemoryBlock old;
+        juce::AudioProcessor::copyXmlToBinary (*xml, old);
+        MasterBlasterProcessor restored;
+        restored.setStateInformation (old.getData(), (int) old.getSize());
+        check (std::lround (restored.state.getRawParameterValue ("limStyle")->load()) == 0, "pre-1.7 session restores with the Classic limiter");
+    }
     proc.setCurrentProgram (0);
     feed (200);
+
+    // Streaming preview: monitoring state only (never in the saved state), shows up in the report.
+    {
+        proc.preview.store (mb::streaming::youtube);
+        feed (4);
+        juce::MemoryBlock pmb;
+        proc.getStateInformation (pmb);
+        MasterBlasterProcessor proc3;
+        proc3.setStateInformation (pmb.getData(), (int) pmb.getSize());
+        check (proc3.preview.load() == mb::streaming::off, "streaming preview is not saved in the session state");
+        const auto rep = proc.loudnessReport();
+        check (rep.contains ("Spotify:") && rep.contains ("Deezer:") && rep.contains ("Streaming preview (YouTube) was ON"),
+               "loudness report lists the platforms and warns that the preview is on");
+        proc.preview.store (mb::streaming::off);
+        check (! proc.loudnessReport().contains ("was ON"), "no preview warning in the report when it is off");
+    }
 
     std::unique_ptr<juce::AudioProcessorEditor> ed (proc.createEditor());
     // Reference track: write 20 s of pink-ish noise to a WAV and analyse it.
@@ -239,6 +269,7 @@ int main (int argc, char** argv)
     // For the screenshot: a rearranged chain with a second EQ, the clipper removed, and Listen on the Glue Comp.
     proc.setChainOrder ({ mb::modEq, mb::modMatch, mb::modDynEq, mb::modMulti, mb::modStereo, mb::modSat, mb::modGlue, mb::modEq + mb::kNumModules });
     proc.listenSlot.store (mb::modGlue);
+    if (argc > 2 && juce::String (argv[2]) == "preview") proc.preview.store (mb::streaming::spotify); // renders the PREVIEW ON state
     // Keep audio flowing while the editor runs so the analyzer and meters fill in.
     for (int i = 0; i < 60; ++i)
     {

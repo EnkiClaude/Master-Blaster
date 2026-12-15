@@ -50,6 +50,17 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
     unpackOrder (params);
     reader2.read (params2);
     params.monitor = monitor.load (std::memory_order_relaxed);
+    {
+        // Streaming preview gain from the latest measurement of the processed output
+        // (the meters sit before the preview, so the preview never feeds back into them).
+        const int pf = preview.load (std::memory_order_relaxed);
+        if (pf != previewHeldPlatform) { previewHeldPlatform = pf; previewHeldDb = 0.0; }
+        const auto& cm = chain.getMeters();
+        if (pf != mb::streaming::off && cm.integrated > -69.0)
+            previewHeldDb = mb::streaming::normalisationGainDb (pf, cm.integrated, cm.truePeakMaxDb);
+        params.previewGainDb = pf != mb::streaming::off ? previewHeldDb : 0.0;
+        previewGainDb.store ((float) params.previewGainDb, std::memory_order_relaxed);
+    }
     params.listen = listenSlot.load (std::memory_order_relaxed);
     chain.setParams (params, &params2);
     if (chain.applyLookaheadIfChanged()) setLatencySamples (chain.getLatencySamples());
@@ -173,8 +184,11 @@ void MasterBlasterProcessor::setStateInformation (const void* data, int sizeInBy
                 if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
                 {
                     const auto child = tree.getChildWithProperty ("id", rp->getParameterID());
-                    if (! child.isValid() || ! child.hasProperty ("value")) continue;
-                    const float norm = rp->convertTo0to1 ((float) child.getProperty ("value"));
+                    float plain;
+                    if (child.isValid() && child.hasProperty ("value")) plain = (float) child.getProperty ("value");
+                    else if (auto it = mbp::legacyValues().find (rp->getParameterID()); it != mbp::legacyValues().end()) plain = it->second; // saved before this parameter existed
+                    else continue;
+                    const float norm = rp->convertTo0to1 (plain);
                     if (std::abs (norm - rp->getValue()) > 1.0e-6f) rp->setValueNotifyingHost (norm);
                 }
             undoManager.clearUndoHistory();
@@ -330,6 +344,7 @@ bool MasterBlasterProcessor::loadUserPreset (const juce::File& file)
     std::map<juce::String, float> values;
     for (auto* e : xml->getChildWithTagNameIterator ("Param"))
         values[e->getStringAttribute ("id")] = (float) e->getDoubleAttribute ("value");
+    for (const auto& [id, v] : mbp::legacyValues()) values.emplace (id, v); // presets saved before a parameter existed
     applyValues (values, true);
     setChainOrder (xml->hasAttribute ("chainOrder") ? orderFromString (xml->getStringAttribute ("chainOrder")) : defaultChainOrder());
     currentPresetName = xml->getStringAttribute ("name", file.getFileNameWithoutExtension());
@@ -421,6 +436,24 @@ void MasterBlasterProcessor::readHistory (float* shortTerm, float* momentary, in
     }
 }
 
+// Estimated playback gain per streaming service, for the loudness report.
+static juce::String streamingReport (float integrated, float tp)
+{
+    juce::String r ("\nStreaming normalisation (estimated playback gain; reference values may change):\n");
+    if (integrated <= -69.0f) return r + "  --  (nothing measured yet)\n\n";
+    for (int p = mb::streaming::spotify; p < mb::streaming::numPlatforms; ++p)
+    {
+        const auto& rule = mb::streaming::rule (p);
+        const double g = mb::streaming::normalisationGainDb (p, integrated, tp);
+        juce::String name = juce::String (rule.name) + ":";
+        r << "  " << name.paddedRight (' ', 10) << (g > 0.05 ? "+" : "") << juce::String (std::abs (g) < 0.05 ? 0.0 : g, 1) << " dB"
+          << "   (" << juce::String (rule.targetLufs, 0) << " LUFS, "
+          << (rule.turnsUp ? "turns up quiet tracks only as far as " + juce::String (rule.upCeilingDbtp, 0) + " dBTP allows" : juce::String ("turns down only"))
+          << ")\n";
+    }
+    return r + "\n";
+}
+
 juce::String MasterBlasterProcessor::loudnessReport() const
 {
     auto f = [] (float v, int dec, const char* unit) { return v < -69.0f ? juce::String ("--") : juce::String (v, dec) + " " + unit; };
@@ -459,9 +492,13 @@ juce::String MasterBlasterProcessor::loudnessReport() const
               ? juce::String ("Note:                  louder than -14 LUFS with a ceiling above -2 dBTP: lossy streaming\n"
                               "                       encoders can push peaks ~1 dB higher; -2 dBTP is recommended.\n")
               : juce::String())
+      << streamingReport (integrated, tp)
       << "Effects chain:         " << (order.isEmpty() ? juce::String ("(none)") : order.joinIntoString (" > ")) << " > Drive > Limiter\n"
       << "\nMeasured to ITU-R BS.1770-4 / EBU R128 (LRA: EBU Tech 3342). Play the whole song from the start after\n"
       << "pressing Reset for a complete integrated / LRA / true-peak reading.\n";
+    if (preview.load() != mb::streaming::off)
+        r << "\nWARNING: Streaming preview (" << mb::streaming::rule (preview.load()).name << ") was ON: the plugin's output had a\n"
+          << "monitoring gain applied. Turn it off before exporting. (The figures above are measured before it.)\n";
     return r;
 }
 

@@ -67,6 +67,9 @@ struct ChainParams
     bool stereoOn = true;
     double width = 1.0;       // 0 = mono, 1 = unchanged, 2 = double side
     bool monoBassOn = true;   double monoBassHz = 120.0;
+    // Per-band side level (1 = unchanged) around fixed crossovers at kWidthXoLowHz / kWidthXoHighHz.
+    std::array<double, 3> bandWidth { 1.0, 1.0, 1.0 };
+    bool safeWidth = false;   // pull added width back when the output would go out of phase (correlation < 0)
 
     bool mbOn = false;
     double xoverLowHz = 150.0, xoverHighHz = 3500.0;
@@ -79,11 +82,14 @@ struct ChainParams
     bool dynOn = false;
     std::array<double, 2> dynHz { 250.0, 3200.0 }, dynQ { 1.5, 2.0 }, dynThreshDb { -24.0, -24.0 }, dynRangeDb { -4.0, -4.0 };
     double dynAttackMs = 5.0, dynReleaseMs = 120.0;
+    std::array<int, 2> dynMode { 0, 0 };          // per band: 0 stereo, 1 mid only, 2 side only
+    std::array<bool, 2> dynBelow { false, false }; // per band: false = cut above threshold, true = boost below (by |range|)
 
     bool compOn = true;
     double compThreshDb = -18.0, compRatio = 2.0, compAttackMs = 30.0, compReleaseMs = 250.0;
     double compKneeDb = 6.0, compMakeupDb = 0.0, compMix = 1.0, compScHpfHz = 90.0;
     bool compAutoRelease = false, compAutoMakeup = false;
+    int compStyle = 0;        // Compressor::Style: 0 Classic, 1 Smooth, 2 Punch
 
     bool satOn = false;
     double satDriveDb = 3.0, satWarmth = 0.0, satMix = 1.0;
@@ -95,10 +101,13 @@ struct ChainParams
     bool limOn = true;
     double limGainDb = 0.0, limCeilingDb = -1.0, limReleaseMs = 80.0, lookaheadMs = 2.0;
     bool autoRelease = true, truePeak = true;
+    int limStyle = 0;           // TruePeakLimiter::Style (the plugin's default for new instances is Clean)
+    double limLink = 1.0, limTransients = 0.0;
 
     int dither = 0; // Dither::Mode
     int compare = 0; // 0 processed, 1 level-matched bypass, 2 delta (processed minus level-matched dry)
     int monitor = 0; // 0 stereo, 1 mono (L+R)/2, 2 side only (L-R)/2 on both speakers
+    double previewGainDb = 0.0; // streaming preview: monitoring-only output gain (0 = off, bit-exact)
 };
 
 struct ChainMeters
@@ -119,6 +128,7 @@ class MasterChain
 public:
     static constexpr double kMaxLookaheadMs = 10.0;
     static constexpr int kChunk = 32; // coefficient update granularity
+    static constexpr double kWidthXoLowHz = 250.0, kWidthXoHighHz = 4000.0; // per-band width crossovers
 
     explicit MasterChain (bool secondaryChain = false) : secondary (secondaryChain)
     {
@@ -136,7 +146,7 @@ public:
         if (second) second->prepare (sr);
         for (auto& s : smooth) s.prepare (sr / kChunk, 20.0);
         for (auto& set : bandComp) for (auto& c : set) c.prepare (sr);
-        for (auto& c : dynComp) c.prepare (sr);
+        for (auto& set : dynComp) for (auto& c : set) c.prepare (sr);
         glue.prepare (sr);
         limiter.prepare (sr, kMaxLookaheadMs);
         currentLive = params.liveMode;
@@ -158,6 +168,14 @@ public:
         adoptOrder();
         matchCoef = msToCoef (3000.0, sr);
         corrDecay = msToCoef (300.0, sr);
+        previewCoef = msToCoef (100.0, sr);
+        wXo[0].setup (kWidthXoLowHz, sr); wXo[1].setup (kWidthXoHighHz, sr);
+        wXoAp.setup (kWidthXoHighHz, sr);
+        wMidAp[0].setup (kWidthXoLowHz, sr); wMidAp[1].setup (kWidthXoHighHz, sr);
+        safeEnergyCoef = msToCoef (80.0, sr);
+        safeAttCoef = msToCoef (10.0, sr);
+        safeRelCoef = msToCoef (250.0, sr);
+        safeOffCoef = msToCoef (10.0, sr);
         reset();
         updateCoefficients (true);
     }
@@ -175,9 +193,12 @@ public:
         for (auto& ch : msAp) for (auto& a : ch) a.reset();
         monoBassXo.reset();
         monoBassAp.reset();
+        resetBandWidth();
+        resetSafeWidth();
         for (auto& set : bandComp) for (auto& c : set) c.reset();
         for (auto& b : dynBand) b.reset();
-        for (auto& c : dynComp) c.reset();
+        for (auto& b : dynBandMS) b.reset();
+        for (auto& set : dynComp) for (auto& c : set) c.reset();
         glue.reset();
         for (auto& f : scHpf) f.reset();
         for (auto& o : os) o.reset();
@@ -198,6 +219,7 @@ public:
         autoMakeupDb = 0.0;
         eDry = eWet = 0.0; matchGain = 1.0;
         duck = 1.0; duckState = 0; duckPhase = 0.0;
+        previewGain = previewTarget;
     }
 
     // p: everything for the main chain (and the first copy of each effect).
@@ -206,6 +228,7 @@ public:
     {
         params = p;
         params.orderCount = std::clamp (params.orderCount, 0, (int) kMaxSlots);
+        previewTarget = p.previewGainDb == 0.0 ? 1.0 : dbToGain (std::clamp (p.previewGainDb, -40.0, 20.0));
         if (second)
         {
             ChainParams q = copy2 != nullptr ? *copy2 : ChainParams();
@@ -215,7 +238,7 @@ public:
                     q.order[(size_t) q.orderCount++] = moduleOfSlot (params.order[(size_t) i]);
             // Shared, chain-wide settings the second copies need (the clipper's threshold follows the drive and ceiling).
             q.limGainDb = p.limGainDb; q.limCeilingDb = p.limCeilingDb; q.limOn = p.limOn;
-            q.liveMode = p.liveMode; q.listen = -1; q.compare = 0; q.monitor = 0;
+            q.liveMode = p.liveMode; q.listen = -1; q.compare = 0; q.monitor = 0; q.previewGainDb = 0.0;
             second->params = q; // its order is adopted together with ours (see adoptOrder)
         }
         if (! sameOrder()) orderPending = true;
@@ -335,7 +358,13 @@ private:
         for (size_t b = 0; b < 3; ++b)
             m.bandGrDb[b] = v (kWetMb) * (v (kMbSt) * bandComp[0][b].getReductionDb() + v (kMbMid) * bandComp[1][b].getReductionDb()
                                           + v (kMbSide) * bandComp[2][b].getReductionDb());
-        for (size_t b = 0; b < 2; ++b) m.dynGrDb[b] = std::min (dynComp[b].getReductionDb(), -params.dynRangeDb[b]) * v (kWetDyn);
+        for (size_t b = 0; b < 2; ++b)
+        {
+            // Cut reads positive; a Boost below band reads negative (the meter shows it as a boost).
+            const auto& c = dynComp[b][(size_t) std::clamp (params.dynMode[b], 0, 2)];
+            const double amt = std::min (c.getReductionDb(), -params.dynRangeDb[b]) * v (kWetDyn);
+            m.dynGrDb[b] = params.dynBelow[b] ? -amt : amt;
+        }
         m.autoMakeupDb = params.compAutoMakeup ? autoMakeupDb : 0.0;
     }
 
@@ -347,7 +376,9 @@ private:
         kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kWetClip,
         kWetEq, kWetLowCut, kWetStereo, kWetMono, kWetMb, kWetDyn, kWetComp, kWetSat, kWetAutoMakeup,
         kEqSt, kEqMid, kEqSide, kMbSt, kMbMid, kMbSide, kCmpOff, kCmpByp, kCmpDelta, kMonSt, kMonMono, kMonSide,
-        kWetMatch, kListen, kWetDc, kMatch0, kNumSmooth = kMatch0 + MatchEq::kBands
+        kWetMatch, kListen, kWetDc, kWBand0, kWBand1, kWBand2, kWetBandW,
+        kDynMode0, // 6 one-hot weights: band b, mode m (stereo / mid / side) at kDynMode0 + 3 * b + m
+        kMatch0 = kDynMode0 + 6, kNumSmooth = kMatch0 + MatchEq::kBands
     };
 
     inline double v (int i) const noexcept { return smooth[(size_t) i].value(); }
@@ -375,6 +406,10 @@ private:
             on (modMatch, p.matchOn),
             (p.listen >= 0 && slotActive (p.listen)) ? 1.0 : 0.0,
             p.dcFilter ? 1.0 : 0.0,
+            p.bandWidth[0], p.bandWidth[1], p.bandWidth[2],
+            on (modStereo, p.stereoOn && (p.bandWidth[0] != 1.0 || p.bandWidth[1] != 1.0 || p.bandWidth[2] != 1.0)),
+            oneHot (p.dynMode[0], 0), oneHot (p.dynMode[0], 1), oneHot (p.dynMode[0], 2),
+            oneHot (p.dynMode[1], 0), oneHot (p.dynMode[1], 1), oneHot (p.dynMode[1], 2),
             p.matchGainsDb[0] * p.matchAmount, p.matchGainsDb[1] * p.matchAmount, p.matchGainsDb[2] * p.matchAmount,
             p.matchGainsDb[3] * p.matchAmount, p.matchGainsDb[4] * p.matchAmount, p.matchGainsDb[5] * p.matchAmount,
             p.matchGainsDb[6] * p.matchAmount, p.matchGainsDb[7] * p.matchAmount, p.matchGainsDb[8] * p.matchAmount,
@@ -423,7 +458,11 @@ private:
         for (auto& ch : xo) { ch[0].setup (xl, fs); ch[1].setup (xh, fs); }
         for (auto& a : xoAp) a.setup (xh, fs);
         for (auto& ch : msAp) { ch[0].setup (xl, fs); ch[1].setup (xh, fs); }
-        for (int b = 0; b < 2; ++b) dynBand[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs);
+        for (int b = 0; b < 2; ++b)
+        {
+            dynBand[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs);
+            dynBandMS[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs);
+        }
         for (auto& f : scHpf) f.setup (Svf::Type::highpass, std::max (10.0, params.compScHpfHz), 0.7071, 0.0, fs);
     }
 
@@ -435,11 +474,16 @@ private:
                 set[b].setParams (p.bandThreshDb[b], p.bandRatio[b], 6.0, p.mbAttackMs, p.mbReleaseMs);
         for (size_t b = 0; b < 2; ++b)
         {
-            dynComp[b].setParams (p.dynThreshDb[b], 4.0, 6.0, p.dynAttackMs, p.dynReleaseMs);
+            for (auto& c : dynComp[b])
+            {
+                c.setParams (p.dynThreshDb[b], 4.0, 6.0, p.dynAttackMs, p.dynReleaseMs);
+                c.setUpward (p.dynBelow[b], -std::min (0.0, p.dynRangeDb[b])); // Boost below: up to |range|
+            }
             dynFloor[b] = dbToGain (std::min (0.0, p.dynRangeDb[b])); // the most the band may cut
         }
-        glue.setParams (p.compThreshDb, p.compRatio, p.compKneeDb, p.compAttackMs, p.compReleaseMs, 5.0, p.compAutoRelease);
+        glue.setParams (p.compThreshDb, p.compRatio, p.compKneeDb, p.compAttackMs, p.compReleaseMs, 5.0, p.compAutoRelease, p.compStyle);
         limiter.setParams (p.limOn ? p.limCeilingDb : 60.0, p.limReleaseMs, p.autoRelease, p.truePeak);
+        limiter.setCharacter (p.limStyle, p.limLink, p.limTransients);
         dither.setMode (p.dither);
     }
 
@@ -462,6 +506,9 @@ private:
         upd (act.eqS, eqOn && live (kEqSide), [this] { for (auto& f : eq[3]) f.reset(); });
         upd (act.match, live (kWetMatch), [this] { for (auto& ch : matchEq) for (auto& f : ch) f.reset(); });
         upd (act.mono, live (kWetMono), [this] { monoBassXo.reset(); monoBassAp.reset(); });
+        upd (act.bandW, live (kWetBandW), [this] { resetBandWidth(); });
+        upd (act.safe, params.safeWidth && live (kWetStereo), [this] { resetSafeWidth(); });
+        if (! live (kWetStereo)) safeGain = 1.0;
         const bool mbOn = live (kWetMb);
         upd (act.mbLR, mbOn && live (kMbSt), [this] { for (size_t c = 0; c < 2; ++c) { for (auto& f : xo[c]) f.reset(); xoAp[c].reset(); }
                                                           for (auto& c : bandComp[0]) c.reset(); });
@@ -469,14 +516,23 @@ private:
                                                          for (auto& c : bandComp[1]) c.reset(); });
         upd (act.mbS, mbOn && live (kMbSide), [this] { for (auto& f : xo[3]) f.reset(); xoAp[3].reset(); for (auto& a : msAp[0]) a.reset();
                                                           for (auto& c : bandComp[2]) c.reset(); });
-        upd (act.dyn, live (kWetDyn), [this] { for (auto& b : dynBand) b.reset(); for (auto& c : dynComp) c.reset(); });
+        upd (act.dyn, live (kWetDyn), [this] { for (auto& b : dynBand) b.reset(); for (auto& c : dynComp) c[0].reset(); });
+        for (size_t b = 0; b < 2; ++b)
+        {
+            // Each band's Stereo / Mid / Side path runs only while its weight is non-zero.
+            upd (act.dynM[b][0], act.dyn && live (kDynMode0 + 3 * (int) b), [this, b] { dynBand[b].reset(); dynComp[b][0].reset(); });
+            for (int ms = 1; ms < 3; ++ms)
+                upd (act.dynM[b][(size_t) ms], act.dyn && live (kDynMode0 + 3 * (int) b + ms),
+                     [this, b, ms] { dynBandMS[b].resetChannel (ms - 1); dynComp[b][(size_t) ms].reset(); });
+        }
         upd (act.glue, live (kWetComp), [this] { glue.reset(); for (auto& f : scHpf) f.reset(); autoMakeupDb = 0.0; });
         upd (act.sat, live (kWetSat), [this] { for (auto& o : os) o.reset(); for (auto& d : dc) d.reset(); });
         upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); adaaPrev = {}; adaaPrevF = {}; });
     }
 
-    struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, mbLR = false, mbM = false, mbS = false,
-                      dyn = false, glue = false, sat = false, clip = false; } act;
+    struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, bandW = false, safe = false, mbLR = false, mbM = false, mbS = false,
+                      dyn = false, glue = false, sat = false, clip = false;
+                      std::array<std::array<bool, 3>, 2> dynM {}; } act;
 
     // ---- Chain order ------------------------------------------------------------
     std::array<int, kMaxSlots> activeOrder { modEq, modMatch, modStereo, modMulti, modDynEq, modGlue, modSat, modClip };
@@ -510,7 +566,7 @@ private:
         auto off = [this] (int idx) { smooth[(size_t) idx].reset (0.0); };
         if (! inActive (modEq)) { off (kWetEq); off (kWetLowCut); }
         if (! inActive (modMatch)) off (kWetMatch);
-        if (! inActive (modStereo)) { off (kWetStereo); off (kWetMono); }
+        if (! inActive (modStereo)) { off (kWetStereo); off (kWetMono); off (kWetBandW); }
         if (! inActive (modMulti)) off (kWetMb);
         if (! inActive (modDynEq)) off (kWetDyn);
         if (! inActive (modGlue)) { off (kWetComp); off (kWetAutoMakeup); }
@@ -621,11 +677,63 @@ private:
                     s = mix (s, hi, mono);
                     m = mix (m, mAp, mono);
                 }
+                const double sIn = s; // side before any widening (reference for Safe Width)
+                if (act.bandW)
+                {
+                    // Per-band width on the side only. The low band gets the high
+                    // crossover's allpass so the bands sum flat; mid goes through the
+                    // same two allpasses so M and S stay phase-aligned (magnitude untouched).
+                    double lo, rest, md, hi;
+                    wXo[0].process (s, lo, rest);
+                    wXo[1].process (rest, md, hi);
+                    lo = wXoAp.process (lo);
+                    const double sb = lo * v (kWBand0) + md * v (kWBand1) + hi * v (kWBand2);
+                    const double mb2 = wMidAp[1].process (wMidAp[0].process (m));
+                    const double wb = v (kWetBandW) * wst;
+                    s = mix (s, sb, wb); m = mix (m, mb2, wb);
+                }
                 s *= mix (1.0, v (kWidth), wst);
+                if (act.safe || safeGain < 1.0) s = safeWidthGain (m, s, sIn, wst);
                 l = m + s; r = m - s;
             }
         }
     }
+
+    // Safe Width: L*R = M^2 - S^2, so the output correlation is >= 0 exactly when the
+    // side energy is no larger than the mid energy. The side gain is pulled down so the
+    // side's energy stays at most max(mid energy, the side energy before widening):
+    // only added width is removed, an already-wide or out-of-phase input is left alone.
+    // Energies are averaged over ~80 ms and the gain moves with 10 ms / 250 ms
+    // attack / release, so there is no zipper noise.
+    inline double safeWidthGain (double m, double s, double sIn, double wst) noexcept
+    {
+        double target = 1.0;
+        if (act.safe)
+        {
+            const double k = safeEnergyCoef;
+            safeEm = m * m + (safeEm - m * m) * k;
+            safeEs = s * s + (safeEs - s * s) * k;
+            safeEi = sIn * sIn + (safeEi - sIn * sIn) * k;
+            const double allowed = std::max (safeEm, safeEi);
+            if (safeWarm > 0) --safeWarm; // the averages need ~30 ms before their ratio means anything
+            else if (safeEs > allowed && safeEs > 1.0e-14)
+                target = std::max (kSafeMinGain, std::sqrt (allowed / safeEs));
+            target = mix (1.0, target, wst);
+        }
+        // Switched off: back to full width within ~50 ms; on: 250 ms release.
+        safeGain = target + (safeGain - target) * (target < safeGain ? safeAttCoef : (act.safe ? safeRelCoef : safeOffCoef));
+        if (target == 1.0 && safeGain > 0.9999) safeGain = 1.0; // settle exactly (a -80 dB step), so a safe mix is bit-exact
+        return s * safeGain;
+    }
+    static constexpr double kSafeMinGain = 0.05;
+
+    void resetBandWidth() noexcept
+    {
+        for (auto& f : wXo) f.reset();
+        wXoAp.reset();
+        for (auto& f : wMidAp) f.reset();
+    }
+    void resetSafeWidth() noexcept { safeEm = safeEs = safeEi = 0.0; safeGain = 1.0; safeWarm = (int) (0.03 * fs); }
 
     inline void mod_mb (double& l, double& r) noexcept
     {
@@ -679,15 +787,53 @@ private:
             double dl = l, dr = r;
             for (size_t b = 0; b < 2; ++b)
             {
-                const double bpl = dynBand[b].bandpass (0, dl), bpr = dynBand[b].bandpass (1, dr);
-                double g = dynComp[b].process (std::max (std::abs (bpl), std::abs (bpr)));
-                g = std::max (g, dynFloor[b]);
-                dl += (g - 1.0) * bpl;
-                dr += (g - 1.0) * bpr;
+                const auto& on = act.dynM[b];
+                if (on[0] && ! on[1] && ! on[2])
+                {
+                    // Stereo (the default): both channels, linked detector.
+                    const double bpl = dynBand[b].bandpass (0, dl), bpr = dynBand[b].bandpass (1, dr);
+                    const double g = dynGain (b, 0, std::max (std::abs (bpl), std::abs (bpr)));
+                    dl += (g - 1.0) * bpl;
+                    dr += (g - 1.0) * bpr;
+                    continue;
+                }
+                // Mid / Side (or a 20 ms crossfade while the mode changes): the band
+                // works on M = (L+R)/2 or S = (L-R)/2 only, with its own detector.
+                double ol = 0.0, orr = 0.0, used = 0.0;
+                if (on[0])
+                {
+                    const double w = v (kDynMode0 + 3 * (int) b);
+                    const double bpl = dynBand[b].bandpass (0, dl), bpr = dynBand[b].bandpass (1, dr);
+                    const double g = dynGain (b, 0, std::max (std::abs (bpl), std::abs (bpr)));
+                    ol += w * (dl + (g - 1.0) * bpl); orr += w * (dr + (g - 1.0) * bpr); used += w;
+                }
+                const double m = 0.5 * (dl + dr), sd = 0.5 * (dl - dr);
+                if (on[1])
+                {
+                    const double w = v (kDynMode0 + 3 * (int) b + 1);
+                    const double bp = dynBandMS[b].bandpass (0, m);
+                    const double m2 = m + (dynGain (b, 1, std::abs (bp)) - 1.0) * bp;
+                    ol += w * (m2 + sd); orr += w * (m2 - sd); used += w;
+                }
+                if (on[2])
+                {
+                    const double w = v (kDynMode0 + 3 * (int) b + 2);
+                    const double bp = dynBandMS[b].bandpass (1, sd);
+                    const double s2 = sd + (dynGain (b, 2, std::abs (bp)) - 1.0) * bp;
+                    ol += w * (m + s2); orr += w * (m - s2); used += w;
+                }
+                dl = ol + (1.0 - used) * dl; dr = orr + (1.0 - used) * dr;
             }
             const double amt = v (kWetDyn);
             l = mix (l, dl, amt); r = mix (r, dr, amt);
         }
+    }
+
+    // Dynamic EQ band gain: a cut down to the range floor, or (Boost below) a boost the compressor caps at |range|.
+    inline double dynGain (size_t b, size_t mode, double detector) noexcept
+    {
+        const double g = dynComp[b][mode].process (detector);
+        return params.dynBelow[b] ? g : std::max (g, dynFloor[b]);
     }
 
     inline void mod_glue (double& l, double& r) noexcept
@@ -938,6 +1084,15 @@ private:
             r = mix (r, std::clamp (listenR, -c, c), w);
         }
 
+        // Streaming preview: the playback gain a platform would apply (monitoring only,
+        // after the meters). Smoothed; skipped entirely at exactly unity so off is bit-exact.
+        if (previewGain != previewTarget)
+        {
+            previewGain = previewTarget + (previewGain - previewTarget) * previewCoef;
+            if (std::abs (previewGain - previewTarget) < 1.0e-7) previewGain = previewTarget;
+        }
+        if (previewGain != 1.0) { l *= previewGain; r *= previewGain; }
+
         // Dither
         l = dither.process (l, 0); r = dither.process (r, 1);
     }
@@ -1004,12 +1159,19 @@ private:
     std::array<std::array<MatchedBiquad, MatchEq::kBands>, 2> matchEq;
     LR4Crossover monoBassXo;
     LR4Allpass monoBassAp;
+    std::array<LR4Crossover, 2> wXo;                       // per-band width split of the side
+    LR4Allpass wXoAp;
+    std::array<LR4Allpass, 2> wMidAp;                      // matching allpasses for the mid
+    double safeEm = 0.0, safeEs = 0.0, safeEi = 0.0, safeGain = 1.0;
+    double safeEnergyCoef = 0.999, safeAttCoef = 0.99, safeRelCoef = 0.999, safeOffCoef = 0.999;
+    int safeWarm = 0;
     std::array<std::array<LR4Crossover, 2>, 4> xo;         // channels L, R, M, S
     std::array<LR4Allpass, 4> xoAp;
     std::array<std::array<LR4Allpass, 2>, 2> msAp;         // allpass pairs for the untouched M or S
     std::array<std::array<Compressor, 3>, 3> bandComp;     // [stereo, mid, side][band]
     std::array<DynamicBand, 2> dynBand;
-    std::array<Compressor, 2> dynComp;
+    std::array<DynamicBand, 2> dynBandMS;                  // the same bands on M (channel 0) and S (channel 1)
+    std::array<std::array<Compressor, 3>, 2> dynComp;      // [band][stereo, mid, side]
     std::array<double, 2> dynFloor { 0.5, 0.5 };
     Compressor glue;
     std::array<Svf, 2> scHpf;
@@ -1036,6 +1198,7 @@ private:
     double autoMakeupDb = 0.0, autoMakeupCoef = 0.9999;
     double corrXY = 0.0, corrXX = 1e-12, corrYY = 1e-12, corrDecay = 0.9995;
     double cachedCeilDb = 1000.0, cachedCeil = 1.0;
+    double previewGain = 1.0, previewTarget = 1.0, previewCoef = 0.999;
     ChainMeters meters;
 };
 } // namespace mb

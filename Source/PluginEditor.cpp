@@ -140,8 +140,10 @@ void GrStrip::timerCallback()
 {
     for (size_t i = 0; i < items.size(); ++i)
     {
-        const float v = jmax (0.0f, items[i].value());
-        shown[i] = v > shown[i] ? v : jmax (v, shown[i] - 0.5f);
+        // Positive = reduction, negative = boost (Dynamic EQ "Boost below"); both fall back slowly.
+        const float v = items[i].value();
+        if (v >= 0.0f) shown[i] = v > shown[i] ? v : jmax (v, shown[i] - 0.5f);
+        else           shown[i] = v < shown[i] ? v : jmin (v, shown[i] + 0.5f);
     }
     repaint();
 }
@@ -160,11 +162,13 @@ void GrStrip::paint (Graphics& g)
         auto track = cell.withSizeKeepingCentre (cell.getWidth(), 6.0f);
         g.setColour (colours::bg);
         g.fillRoundedRectangle (track, 2.0f);
-        const float frac = jlimit (0.0f, 1.0f, shown[(size_t) i] / maxDb);
-        g.setColour (colours::accent2);
-        g.fillRoundedRectangle (track.withLeft (track.getRight() - track.getWidth() * frac), 2.0f);
+        const float sv = shown[(size_t) i];
+        const float frac = jlimit (0.0f, 1.0f, std::abs (sv) / maxDb);
+        g.setColour (sv < 0.0f ? colours::accent : colours::accent2);
+        if (sv < 0.0f) g.fillRoundedRectangle (track.withWidth (track.getWidth() * frac), 2.0f); // boost grows from the left
+        else           g.fillRoundedRectangle (track.withLeft (track.getRight() - track.getWidth() * frac), 2.0f);
         g.setColour (colours::text);
-        g.drawText (shown[(size_t) i] < 0.05f ? String ("0.0") : String (-shown[(size_t) i], 1), txt, Justification::centredRight);
+        g.drawText (std::abs (sv) < 0.05f ? String ("0.0") : (sv < 0.0f ? "+" + String (-sv, 1) : String (-sv, 1)), txt, Justification::centredRight);
     }
 }
 
@@ -223,6 +227,7 @@ void Panel::setCopy (int copy)
         powerAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (state, mbp::paramIdForCopy (powerId, copy), *power);
     }
     build();
+    if (headerToggleId.isNotEmpty()) setHeaderToggle (headerToggleId, headerToggleLabel, headerW);
     repaint();
 }
 
@@ -232,6 +237,14 @@ void Panel::setHeaderComponent (std::unique_ptr<Component> c, int width)
     headerW = width;
     addAndMakeVisible (*header);
     updateDim();
+}
+
+void Panel::setHeaderToggle (const String& id, const String& label, int width)
+{
+    if (header) removeChildComponent (header.get());
+    headerToggleId = id; headerToggleLabel = label;
+    setHeaderComponent (std::make_unique<Toggle> (state, mbp::paramIdForCopy (id, shownCopy), label), width);
+    resized();
 }
 
 int Panel::preferredHeight() const
@@ -267,7 +280,7 @@ void Panel::paintOverChildren (Graphics& g)
 void Panel::resized()
 {
     if (power) power->setBounds (getWidth() - pad - 40, 6, 40, 18);
-    if (header) header->setBounds (getWidth() - pad - 48 - headerW, 5, headerW, 20);
+    if (header) header->setBounds (getWidth() - pad - 48 - headerW, headerToggleId.isNotEmpty() ? 6 : 5, headerW, headerToggleId.isNotEmpty() ? 18 : 20);
     for (size_t i = 0; i < items.size(); ++i)
     {
         const int c = (int) i % columns, row = (int) i / columns;
@@ -1032,9 +1045,28 @@ void MeterPanel::paint (Graphics& g)
              d.tp > proc.state.getRawParameterValue ("limCeiling")->load() + 0.05f ? colours::warn : colours::text);
 
     area.removeFromTop (100); // target knob and buttons (positioned in resized)
-    g.setColour (colours::dim);
-    g.setFont (FontOptions (11.0f));
-    g.drawFittedText (status, area.removeFromTop (58), Justification::topLeft, 4);
+    {
+        auto st = area.removeFromTop (58);
+        const int pf = proc.preview.load();
+        if (pf != mb::streaming::off)
+        {
+            // Hard to miss: the preview changes the plugin's output, so it must not be left on for an export.
+            auto banner = st.removeFromTop (34).toFloat();
+            g.setColour (colours::accent2);
+            g.fillRoundedRectangle (banner, 4.0f);
+            g.setColour (colours::bg);
+            g.setFont (FontOptions (12.0f, Font::bold));
+            g.drawText ("PREVIEW ON - turn off before export", banner.removeFromTop (18.0f), Justification::centred);
+            const float pg = proc.previewGainDb.load();
+            g.setFont (FontOptions (11.0f));
+            g.drawText (String (mb::streaming::rule (pf).name) + " playback gain " + (pg > 0.05f ? "+" : "") + String (std::abs (pg) < 0.05f ? 0.0f : pg, 1)
+                            + " dB (monitoring only)" + (d.i <= -69.0f ? ", measuring..." : ""),
+                        banner, Justification::centred);
+        }
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawFittedText (status, st, Justification::topLeft, pf != mb::streaming::off ? 2 : 4);
+    }
 
     auto bar = [&] (const String& name, float value, float minV, float maxV, bool fromRight, Colour c)
     {
@@ -1102,6 +1134,33 @@ void MeterPanel::paint (Graphics& g)
         g.fillRect (Rectangle<float> (x - 2.0f, track.getY() - 2.0f, 4.0f, track.getHeight() + 4.0f));
         g.setColour (colours::text);
         g.drawText (String (d.corr, 2), txt, Justification::centredRight);
+    }
+
+    // Streaming normalisation: how much each service would turn this master down (or up).
+    {
+        area.removeFromTop (8);
+        auto head = area.removeFromTop (18);
+        g.setColour (colours::text);
+        g.setFont (FontOptions (13.0f, Font::bold));
+        g.drawText ("STREAMING", head, Justification::centredLeft);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (10.0f));
+        g.drawText ("playback gain (estimate)", head, Justification::centredRight);
+        const int pfOn = proc.preview.load();
+        const int rows = 3, colW = area.getWidth() / 2;
+        auto grid = area.removeFromTop (rows * 16);
+        for (int pf = mb::streaming::spotify; pf < mb::streaming::numPlatforms; ++pf)
+        {
+            const int i = pf - mb::streaming::spotify;
+            auto b = Rectangle<int> (grid.getX() + (i / rows) * colW, grid.getY() + (i % rows) * 16, colW - (i / rows == 0 ? 12 : 0), 16);
+            const double gdb = mb::streaming::normalisationGainDb (pf, d.i, d.tp);
+            g.setFont (FontOptions (11.0f, pf == pfOn ? Font::bold : Font::plain));
+            g.setColour (pf == pfOn ? colours::accent2 : colours::dim);
+            g.drawText (mb::streaming::rule (pf).name, b, Justification::centredLeft);
+            g.setColour (pf == pfOn ? colours::accent2 : colours::text);
+            g.drawText (d.i <= -69.0f ? String ("--") : (gdb > 0.05 ? "+" : "") + String (std::abs (gdb) < 0.05 ? 0.0 : gdb, 1) + " dB",
+                        b, Justification::centredRight);
+        }
     }
 
     // Loudness history: last 60 s of short-term (line) and momentary (faint) loudness, with the target.
@@ -1197,13 +1256,13 @@ void MeterPanel::resized()
 MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     : AudioProcessorEditor (p), proc (p),
       eq (p.state, "Input / EQ", "eqOn", 8),
-      stereo (p.state, "Stereo", "stereoOn", 2),
+      stereo (p.state, "Stereo", "stereoOn", 3),
       sat (p.state, "Saturate", "satOn", 2),
       mb (p.state, "Multiband", "mbOn", 7),
-      dyn (p.state, "Dynamic EQ", "dynOn", 5),
-      glue (p.state, "Glue Comp", "compOn", 5),
+      dyn (p.state, "Dynamic EQ", "dynOn", 7),
+      glue (p.state, "Glue Comp", "compOn", 6),
       clip (p.state, "Clipper", "clipOn", 2),
-      lim (p.state, "Limiter", "limOn", 4),
+      lim (p.state, "Limiter", "limOn", 6),
       analyzer (p),
       meters (p),
       chainStrip (p)
@@ -1226,9 +1285,13 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     eq.addSpacer();
     eq.addKnob ("highShelfDb", "Air");
 
+    stereo.addKnob ("lowWidth", "Low Width");
+    stereo.addKnob ("midWidth", "Mid Width");
+    stereo.addKnob ("highWidth", "High Width");
     stereo.addKnob ("width", "Width");
     stereo.addToggle ("monoBassOn", "Mono Bass");
     stereo.addKnob ("monoBassHz", "Mono Below");
+    stereo.setHeaderToggle ("safeWidth", "Safe Width", 76);
 
     sat.addKnob ("satDrive", "Drive");
     sat.addKnob ("satWarmth", "Warmth");
@@ -1262,11 +1325,15 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     dyn.addKnob ("dyn0Q", "1 Q");
     dyn.addKnob ("dyn0Thresh", "1 Thr");
     dyn.addKnob ("dyn0Range", "1 Range");
+    dyn.addChoice ("dyn0Mode", "1 Mode");
+    dyn.addChoice ("dyn0Dir", "1 Action");
     dyn.addKnob ("dynAttack", "Attack");
     dyn.addKnob ("dyn1Hz", "2 Freq");
     dyn.addKnob ("dyn1Q", "2 Q");
     dyn.addKnob ("dyn1Thresh", "2 Thr");
     dyn.addKnob ("dyn1Range", "2 Range");
+    dyn.addChoice ("dyn1Mode", "2 Mode");
+    dyn.addChoice ("dyn1Dir", "2 Action");
     dyn.addKnob ("dynRelease", "Release");
     dyn.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                 { "1", [&m] { return m.dynGr[0].load(); } },
@@ -1278,6 +1345,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     glue.addKnob ("compAttack", "Attack");
     glue.addKnob ("compRelease", "Release");
     glue.addKnob ("compKnee", "Knee");
+    glue.addChoice ("compStyle", "Style");
     glue.addKnob ("compScHpf", "SC HPF");
     glue.addKnob ("compMakeup", "Makeup");
     glue.addKnob ("compMix", "Mix");
@@ -1290,6 +1358,9 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     lim.addKnob ("limGain", "Drive");
     lim.addKnob ("limCeiling", "Ceiling");
     lim.addKnob ("limRelease", "Release");
+    lim.addKnob ("limLink", "Link");
+    lim.addKnob ("limTransients", "Transients");
+    lim.addChoice ("limStyle", "Style");
     lim.addChoice ("lookahead", "Lookahead");
     lim.addToggle ("autoRelease", "Auto Rel");
     lim.addToggle ("truePeak", "True Peak");
@@ -1343,7 +1414,14 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     deltaButton.setTooltip ("Hear only what the processing adds or removes (processed minus level-matched input).");
     bypassButton.onClick = [this] { setCompare (proc.compare.load() == MasterBlasterProcessor::compareBypass ? 0 : MasterBlasterProcessor::compareBypass); };
     deltaButton.onClick = [this] { setCompare (proc.compare.load() == MasterBlasterProcessor::compareDelta ? 0 : MasterBlasterProcessor::compareDelta); };
-    for (auto* c : std::initializer_list<Component*> { &presetBox, &saveButton, &undoButton, &redoButton, &bypassButton, &deltaButton, &monoButton, &sideButton })
+    previewBox.addItem ("Preview: off", 1);
+    for (int pf = mb::streaming::spotify; pf < mb::streaming::numPlatforms; ++pf)
+        previewBox.addItem (String ("Preview: ") + mb::streaming::rule (pf).name, pf + 1);
+    previewBox.setTooltip ("Streaming preview (MONITORING ONLY): hear your master at the level a streaming service will play it, "
+                           "using the measured integrated loudness (and true peak). Use it to compare with references at the same level. "
+                           "It changes the plugin's output, so TURN IT OFF BEFORE EXPORTING. Never saved with the session or presets.");
+    previewBox.onChange = [this] { proc.preview.store (jmax (0, previewBox.getSelectedId() - 1)); timerCallback(); };
+    for (auto* c : std::initializer_list<Component*> { &presetBox, &saveButton, &undoButton, &redoButton, &bypassButton, &deltaButton, &monoButton, &sideButton, &previewBox })
         content.addAndMakeVisible (c);
 
     for (auto* c : std::initializer_list<Component*> { &eq, &stereo, &sat, &mb, &dyn, &glue, &clip, &lim, &analyzer, &meters, &chainStrip })
@@ -1353,7 +1431,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     addMouseListener (this, true); // every click starts a new undo step
 
     // Rows: [EQ | Limiter] [Multiband | Glue] [Dynamic EQ | Stereo | Saturate] [Analyzer], meters on the right.
-    leftW = jmax (eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth());
+    leftW = std::max ({ eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth(),
+                       dyn.preferredWidth() + stereo.preferredWidth() + sat.preferredWidth() + clip.preferredWidth() + 3 * gap });
     rowH = std::max ({ eq.preferredHeight(), lim.preferredHeight(), mb.preferredHeight(), glue.preferredHeight(), dyn.preferredHeight() });
     baseW = gap + leftW + gap + metersW + gap;
     baseH = headerH + chainH + gap + 3 * (rowH + gap) + analyzerH + gap;
@@ -1410,6 +1489,13 @@ void MasterBlasterEditor::timerCallback()
     deltaButton.setToggleState (proc.compare.load() == MasterBlasterProcessor::compareDelta, dontSendNotification);
     monoButton.setToggleState (proc.monitor.load() == MasterBlasterProcessor::monitorMono, dontSendNotification);
     sideButton.setToggleState (proc.monitor.load() == MasterBlasterProcessor::monitorSide, dontSendNotification);
+    {
+        const int pf = proc.preview.load();
+        if (previewBox.getSelectedId() != pf + 1 && ! previewBox.isPopupActive()) previewBox.setSelectedId (pf + 1, dontSendNotification);
+        previewBox.setColour (ComboBox::backgroundColourId, pf != 0 ? mbgui::colours::accent2 : mbgui::colours::bg);
+        previewBox.setColour (ComboBox::textColourId, pf != 0 ? mbgui::colours::bg : mbgui::colours::dim);
+        previewBox.setColour (ComboBox::arrowColourId, pf != 0 ? mbgui::colours::bg : mbgui::colours::dim);
+    }
     if (presetBox.getText() != proc.currentPresetName && ! presetBox.isPopupActive())
         presetBox.setText (proc.currentPresetName, dontSendNotification);
 }
@@ -1509,6 +1595,8 @@ void MasterBlasterEditor::resized()
         auto c = Rectangle<int> (gap + leftW + gap, 0, metersW, headerH).withSizeKeepingCentre (metersW, 28);
         const int w = (metersW - 3 * 5) / 4;
         for (auto* b : { &bypassButton, &deltaButton, &monoButton, &sideButton }) { b->setBounds (c.removeFromLeft (w)); c.removeFromLeft (5); }
+        // Streaming preview sits just left of them, in the free space after Redo.
+        previewBox.setBounds (Rectangle<int> (gap + leftW + gap - 9 - 122, 0, 122, headerH).withSizeKeepingCentre (122, 28));
     }
 
     auto placeRow = [&] (std::initializer_list<mbgui::Panel*> panels, int y)

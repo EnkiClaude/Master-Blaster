@@ -1,6 +1,6 @@
 # Master Blaster quality audit (v1.5.1)
 
-> **Update:** v1.6.0 fixes the P0 bug and both P1 items. See [Status after v1.6](#status-after-v16) at the end. The scorecard and findings below describe v1.5.1 as audited.
+> **Update:** v1.6.0 fixes the P0 bug and both P1 items, and v1.7–1.8 the limiter and stereo/dynamics items. See [Status after v1.6](#status-after-v16) and [Status after v1.8](#status-after-v18) at the end. The scorecard and findings below describe v1.5.1 as audited.
 
 This audit has two parts:
 
@@ -229,3 +229,53 @@ These were measured with the same harness (`tools/audit/audit.cpp`) after the v1
 * Latency at 48 kHz goes from 147 to 151 samples (3.15 ms) and is reported to the host as before.
 
 **Still open:** the P2/P3 items and the v1.7+ roadmap above (limiter release styles, channel link, per-band width, and so on).
+
+---
+
+## Status after v1.8
+
+v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. They also add the platform normalisation preview from the "Later" list. Measured with `tools/audit/audit.cpp` and `tests/dsp_tests.cpp`.
+
+**Limiter styles** (48 kHz, Auto Release on, 80 ms):
+
+| Test | Classic (v1.6) | Clean | Punchy | Loud |
+|---|---|---|---|---|
+| THD, 40 Hz sine, 3 / 6 / 10 dB GR | 0.23 / 0.25 / 0.38 % | **< 0.001 %** | 0.002 / 0.001 / 0.001 % | 0.63 / 0.67 / 0.71 % |
+| THD, 100 Hz sine, 6 dB GR | 0.031 % | < 0.001 % | < 0.001 % | < 0.001 % |
+| SMPTE IMD (60 Hz + 7 kHz), 3 / 6 / 10 dB | 0.14 / 0.16 / 0.26 % | **< 0.001 %** | < 0.001 % | 0.14 / 0.10 / 0.09 % |
+| Output at the same drive, music-like test signal | −10.8 dB | −12.0 dB | −9.8 dB | −8.4 dB |
+
+* **How it works.** Clean holds the deepest reduction of the last 30 ms before releasing. That spans a whole cycle of any bass note, so the gain no longer ripples with the waveform. The price is about 1.2 dB less loudness at the same Drive, which Auto Match makes up for.
+* **Ceiling.** It holds for every style × link (100/50/0 %) × transients (0/100 %): −1.06 dBTP for a −1 dBTP ceiling, checked independently with 16x interpolation. It also holds while those settings are changed during limiting.
+* **Stereo Link.** A left-only hit reduces the right channel by 13.4 dB at 100 % link and by 0 dB at 0 %.
+* **Transients.** At 100 %, 2.4 dB more energy of each hit's attack gets through.
+* **Compatibility.** Classic is bit-exact with v1.6. New instances default to Clean; sessions and user presets saved before v1.7 restore as Classic.
+* **Real-time safety and CPU.** 0 heap allocations, including switching to unlinked mid-stream. CPU is within measurement noise (the limiter's gain path is small next to the 16x true-peak detectors).
+
+**Glue Comp styles** (50 Hz tone, matched 8 dB GR, attack 5 ms, release 60 ms):
+* THD: Classic 0.375 %, **Smooth 0.030 %**, Punch < 0.001 %.
+* All three reach the static curve (9.0 dB expected).
+* Classic is bit-exact with v1.6.
+
+**Dynamic EQ:**
+* Side mode leaves a loud mono signal bit-exact.
+* On side-only content it cuts by exactly the Range (−6.00 dB).
+* Boost-below lifts a quiet in-band tone by +5.98 dB and leaves a loud one (+0.04 dB).
+
+**Per-band width:**
+* At 100 % the bands sum flat to 1e-8 dB.
+* Low Width 0 % makes 60 Hz side −49.6 dB (mono) while 8 kHz is untouched.
+* With 200 % width on decorrelated noise, Safe Width raises the worst 100 ms correlation from −0.62 to −0.03.
+* The defaults are byte-identical to v1.6.
+
+**Streaming preview:**
+* Gains follow each platform's reference and true-peak rule, e.g. −9 LUFS → Spotify −5 dB, Apple −7 dB.
+* It applies after the meters, so it can't feed back. With it off, the output is bit-exact.
+* The reference values for Apple's turn-up rule, Amazon, Tidal and Deezer are as widely reported, not confirmed. See `docs/notes/streaming-preview.md`.
+
+**Still open:**
+* multiband limiting,
+* codec preview,
+* linear-phase / HQ modes,
+* genre targets,
+* the P3 polish items.

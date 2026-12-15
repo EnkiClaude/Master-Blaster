@@ -1,6 +1,7 @@
 // Numerical tests for the Master Blaster DSP core. They don't need JUCE.
 #include "../Source/dsp/MasterChain.h"
 #include "../Source/dsp/AutoMatch.h"
+#include "../Source/dsp/Streaming.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -883,6 +884,611 @@ static void testCleanDriveAndRobustness()
     }
 }
 
+// v1.7 limiter: styles, stereo link and transients.
+static double limiterThdPct (int style, double f, double driveDb, double fs = 48000.0)
+{
+    TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+    lim.setParams (-1.0, 80.0, true, true); lim.setCharacter (style, 1.0, 0.0);
+    const int skip = (int) fs, N = (int) fs * 2;
+    const double a = dbToGain (-1.0 + driveDb);
+    double re[11] {}, im[11] {};
+    for (int i = 0; i < skip + N; ++i)
+    {
+        double l = a * std::sin (2 * kPi * f / fs * i), r = l;
+        lim.process (l, r);
+        if (i >= skip)
+            for (int k = 1; k <= 10; ++k) { const double w = 2 * kPi * k * f / fs * i; re[k] += l * std::cos (w); im[k] += l * std::sin (w); }
+    }
+    double h = 0; for (int k = 2; k <= 10; ++k) h += re[k] * re[k] + im[k] * im[k];
+    return 100.0 * std::sqrt (h / (re[1] * re[1] + im[1] * im[1]));
+}
+
+static void testLimiterStyles()
+{
+    const double fs = 44100.0, ceil = dbToGain (-1.0);
+    const char* names[] = { "Classic", "Clean", "Punchy", "Loud" };
+
+    // 1) The ceiling holds for every style, link and transients setting (independent 16x check).
+    double worstTp = -100.0, worstSp = -100.0;
+    for (int style = 0; style < 4; ++style)
+        for (double link : { 1.0, 0.5, 0.0 })
+            for (double trans : { 0.0, 1.0 })
+            {
+                TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+                lim.setParams (-1.0, 50.0, true, true); lim.setCharacter (style, link, trans);
+                std::mt19937 rng (99);
+                std::normal_distribution<double> nd (0.0, 0.5);
+                Svf bl1, bl2, br1, br2;
+                for (auto* f : { &bl1, &bl2, &br1, &br2 }) f->setup (Svf::Type::lowpass, 16000.0, 0.7071, 0.0, fs);
+                std::vector<double> outL, outR;
+                for (int i = 0; i < (int) fs; ++i)
+                {
+                    double l = bl2.process (bl1.process (nd (rng))) + 0.8 * std::sin (2 * kPi * 11025.0 / fs * i + 0.785);
+                    double r = 0.6 * br2.process (br1.process (nd (rng))) + 1.5 * std::sin (2 * kPi * 50.0 / fs * i);
+                    if (i % 7000 == 0) { l = 8.0; r = -0.3; }
+                    if (i % 7000 == 3500) { l = 0.2; r = 6.0; }
+                    lim.process (l, r);
+                    outL.push_back (l); outR.push_back (r);
+                    worstSp = std::max ({ worstSp, gainToDb (std::abs (l)), gainToDb (std::abs (r)) });
+                }
+                worstTp = std::max (worstTp, gainToDb (std::max (truePeak16x (outL), truePeak16x (outR))));
+            }
+    check (worstSp <= -1.0 + 1e-9, "limiter styles x link x transients: sample peak <= ceiling (dBFS)", worstSp);
+    check (worstTp <= -1.0 + 0.01, "limiter styles x link x transients: true peak (16x check) <= ceiling (dBTP)", worstTp);
+
+    // 2) Changing style, link and transients while limiting: ceiling holds, output finite.
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0); lim.setParams (-1.0, 50.0, true, true);
+        std::mt19937 rng (7); std::uniform_real_distribution<double> u (0.0, 1.0); std::normal_distribution<double> nd (0.0, 0.7);
+        double pk = 0.0; bool finite = true;
+        for (int i = 0; i < (int) fs * 2; ++i)
+        {
+            if (i % 1500 == 0) lim.setCharacter ((int) (u (rng) * 4), u (rng) < 0.3 ? 1.0 : u (rng), u (rng) < 0.3 ? 0.0 : u (rng));
+            double l = nd (rng) + std::sin (2 * kPi * 45.0 / fs * i), r = nd (rng);
+            lim.process (l, r);
+            finite = finite && std::isfinite (l) && std::isfinite (r);
+            pk = std::max ({ pk, std::abs (l), std::abs (r) });
+        }
+        check (finite && pk <= ceil + 1e-9, "limiter: changing style/link/transients while limiting keeps the ceiling (dBFS)", gainToDb (pk));
+    }
+
+    // 3) Bass distortion: Clean and Punchy hold the gain steady through a bass note.
+    double thd[4];
+    for (int style = 0; style < 4; ++style) thd[style] = limiterThdPct (style, 40.0, 6.0);
+    std::printf ("       40 Hz sine, 6 dB GR, Auto Rel: THD Classic %.3f %%, Clean %.4f %%, Punchy %.4f %%, Loud %.3f %%\n",
+                 thd[0], thd[1], thd[2], thd[3]);
+    check (thd[1] < 0.01 && thd[1] < thd[0] * 0.05, "Clean: 40 Hz THD at 6 dB GR far below Classic (%)", thd[1]);
+    check (thd[2] < 0.05, "Punchy: 40 Hz THD at 6 dB GR (%)", thd[2]);
+
+    // 4) Stereo link: a left-only hit turns the right channel down when linked, not when unlinked.
+    for (double link : { 1.0, 0.0 })
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+        lim.setParams (-1.0, 50.0, true, true); lim.setCharacter (1, link, 0.0);
+        double minR = 1.0;
+        for (int i = 0; i < 4000; ++i)
+        {
+            double l = (i >= 1000 && i < 1100) ? 4.0 * std::sin (2 * kPi * 1000.0 / fs * i) : 0.0, r = 0.5;
+            lim.process (l, r);
+            if (i > lim.getLatency()) minR = std::min (minR, r);
+        }
+        const double grR = -gainToDb (minR / 0.5);
+        if (link == 1.0) check (grR > 10.0, "Stereo Link 100 %: right channel follows the left's reduction (dB)", grR);
+        else check (grR < 0.01, "Stereo Link 0 %: right channel untouched by a left-only hit (dB)", grR);
+    }
+
+    // 5) Transients: more of each hit's attack gets through (the gain falls later).
+    double attack[2];
+    for (int k = 0; k < 2; ++k)
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (5.0);
+        lim.setParams (-1.0, 50.0, true, true); lim.setCharacter (1, 1.0, k == 0 ? 0.0 : 1.0);
+        // Hits that rise over ~4 ms to well over the ceiling: measure the output energy of the rise.
+        double e = 0.0;
+        const int lat = lim.getLatency();
+        for (int i = 0; i < (int) fs; ++i)
+        {
+            const int ph = i % 11025;
+            const double env = ph < 176 ? ph / 176.0 : std::exp (-(ph - 176) / 2000.0);
+            double l = 3.0 * env * std::sin (2 * kPi * 80.0 / fs * ph), r = l;
+            lim.process (l, r);
+            const int src = (i - lat) % 11025;
+            if (i >= lat && src < 150 && i > 11025) e += l * l;
+        }
+        attack[k] = e;
+    }
+    const double gainDb = 10.0 * std::log10 (attack[1] / attack[0]);
+    check (gainDb > 1.0, "Transients 100 %: more of the attack before a hit gets through (dB)", gainDb);
+
+    // 6) Loudness at the same drive on music-like material (information only).
+    for (int style = 0; style < 4; ++style)
+    {
+        TruePeakLimiter lim; lim.prepare (fs, 10.0); lim.setLookahead (2.0);
+        lim.setParams (-1.0, 80.0, true, true); lim.setCharacter (style, 1.0, 0.0);
+        std::mt19937 rng (5); std::normal_distribution<double> nd (0.0, 1.0);
+        double lp = 0.0, e = 0.0; int n = 0;
+        for (int i = 0; i < (int) fs * 4; ++i)
+        {
+            lp = 0.9 * lp + 0.1 * nd (rng);
+            const int ph = i % 22050;
+            const double kick = ph < 4000 ? 2.5 * std::exp (-ph / 900.0) * std::sin (2 * kPi * 55.0 / fs * ph) : 0.0;
+            double l = 0.8 * lp + kick + 0.6 * std::sin (2 * kPi * 41.0 / fs * i), r = l;
+            lim.process (l, r);
+            if (i > (int) fs) { e += l * l; ++n; }
+        }
+        std::printf ("       music-like test, same drive: %-11s output %.2f dB RMS\n", names[style], gainToDb (std::sqrt (e / n)));
+    }
+}
+
+static void testStreamingPreview()
+{
+    namespace st = mb::streaming;
+    auto near = [] (double a, double b) { return std::abs (a - b) < 1e-9; };
+    // 1) Gain per platform. A loud master: -9 LUFS, -1 dBTP.
+    check (near (st::normalisationGainDb (st::spotify, -9.0, -1.0), -5.0), "Spotify, -9 LUFS: turned down 5 dB", st::normalisationGainDb (st::spotify, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::apple, -9.0, -1.0), -7.0), "Apple (-16), -9 LUFS: turned down 7 dB", st::normalisationGainDb (st::apple, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::youtube, -9.0, -1.0), -5.0), "YouTube, -9 LUFS: -5 dB", st::normalisationGainDb (st::youtube, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::amazon, -9.0, -1.0), -5.0), "Amazon, -9 LUFS: -5 dB", st::normalisationGainDb (st::amazon, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::tidal, -9.0, -1.0), -5.0), "Tidal, -9 LUFS: -5 dB", st::normalisationGainDb (st::tidal, -9.0, -1.0));
+    check (near (st::normalisationGainDb (st::deezer, -9.0, -1.0), -6.0), "Deezer (-15), -9 LUFS: -6 dB", st::normalisationGainDb (st::deezer, -9.0, -1.0));
+    // A quiet master: -20 LUFS. Spotify raises it only as far as -1 dBTP allows.
+    check (near (st::normalisationGainDb (st::spotify, -20.0, -10.0), 6.0), "Spotify, -20 LUFS / -10 dBTP: +6 dB (full)", st::normalisationGainDb (st::spotify, -20.0, -10.0));
+    check (near (st::normalisationGainDb (st::spotify, -20.0, -4.0), 3.0), "Spotify, -20 LUFS / -4 dBTP: +3 dB (peak-limited)", st::normalisationGainDb (st::spotify, -20.0, -4.0));
+    check (near (st::normalisationGainDb (st::spotify, -20.0, 0.5), 0.0), "Spotify, -20 LUFS / +0.5 dBTP: not raised", st::normalisationGainDb (st::spotify, -20.0, 0.5));
+    check (near (st::normalisationGainDb (st::apple, -20.0, -6.0), 4.0), "Apple, -20 LUFS / -6 dBTP: +4 dB", st::normalisationGainDb (st::apple, -20.0, -6.0));
+    check (near (st::normalisationGainDb (st::youtube, -20.0, -10.0), 0.0), "YouTube, -20 LUFS: never turned up", st::normalisationGainDb (st::youtube, -20.0, -10.0));
+    check (near (st::normalisationGainDb (st::deezer, -20.0, -10.0), 0.0), "Deezer, -20 LUFS: never turned up", st::normalisationGainDb (st::deezer, -20.0, -10.0));
+    check (near (st::normalisationGainDb (st::spotify, -14.0, -1.0), 0.0), "Spotify, exactly -14 LUFS: 0 dB", st::normalisationGainDb (st::spotify, -14.0, -1.0));
+    check (near (st::normalisationGainDb (st::spotify, -150.0, -150.0), 0.0) && near (st::normalisationGainDb (st::off, -9.0, -1.0), 0.0)
+               && near (st::normalisationGainDb (99, -9.0, -1.0), 0.0),
+           "nothing measured / preview off / bad index: 0 dB", 0.0);
+
+    const double fs = 48000.0;
+    std::mt19937 rng (21); std::normal_distribution<double> nd (0.0, 0.2);
+    std::vector<double> srcL ((size_t) fs * 3), srcR (srcL.size());
+    for (size_t i = 0; i < srcL.size(); ++i) { srcL[i] = nd (rng); srcR[i] = nd (rng); }
+    auto gen = [&] (int i, double& l, double& r) { l = srcL[(size_t) i]; r = srcR[(size_t) i]; };
+
+    // 2) Preview off is bit-exact: the default chain with previewGainDb = 0, and a chain whose
+    //    preview was on and then switched off (once the fade has finished, ~2 s), match one that never used it.
+    {
+        MasterChain a, b; ChainParams p;
+        a.setParams (p); a.prepare (fs);
+        auto pb = p; pb.previewGainDb = -8.0;
+        b.setParams (pb); b.prepare (fs);
+        std::vector<double> La, Ra, Lb, Rb, tmpL (256), tmpR (256);
+        // b: half a second with the preview on, then off.
+        int done = 0;
+        for (; done + 256 <= (int) srcL.size(); done += 256)
+        {
+            for (int i = 0; i < 256; ++i) { gen (done + i, tmpL[(size_t) i], tmpR[(size_t) i]); }
+            if (done == (int) fs / 2 - ((int) fs / 2) % 256) b.setParams (p);
+            b.process (tmpL.data(), tmpR.data(), 256);
+            for (int i = 0; i < 256; ++i) { Lb.push_back (tmpL[(size_t) i]); Rb.push_back (tmpR[(size_t) i]); }
+        }
+        runChain (a, gen, done, La, Ra);
+        double err = 0.0;
+        for (size_t i = (size_t) fs * 5 / 2; i < La.size(); ++i) err = std::max ({ err, std::abs (La[i] - Lb[i]), std::abs (Ra[i] - Rb[i]) });
+        check (err == 0.0, "preview switched off: output bit-exact vs never used (max diff)", err);
+        double errNull = 0.0;
+        MasterChain c; auto q = allOff(); c.setParams (q); c.prepare (fs);
+        std::vector<double> Lc, Rc; runChain (c, gen, 24000, Lc, Rc);
+        const int lat = c.getLatencySamples();
+        for (size_t i = (size_t) lat; i < Lc.size(); ++i) errNull = std::max (errNull, std::abs (Lc[i] - srcL[i - (size_t) lat]));
+        check (errNull == 0.0, "preview off, all modules off: bit-exact delayed input", errNull);
+    }
+    // 3) Preview on: the output is the processed signal scaled by the gain; meters unaffected; smooth change.
+    {
+        MasterChain a, b; auto p = allOff();
+        a.setParams (p); a.prepare (fs);
+        auto pb = p; pb.previewGainDb = -6.0;
+        b.setParams (pb); b.prepare (fs);
+        std::vector<double> La, Ra, Lb, Rb;
+        runChain (a, gen, (int) fs * 2, La, Ra, (int) fs);
+        runChain (b, gen, (int) fs * 2, Lb, Rb, (int) fs);
+        const double diff = rmsDb (Lb) - rmsDb (La);
+        check (std::abs (diff + 6.0) < 1e-6, "preview -6 dB: output level change (dB)", diff);
+        check (a.getMeters().integrated == b.getMeters().integrated && a.getMeters().truePeakMaxDb == b.getMeters().truePeakMaxDb,
+               "preview does not change the loudness / true-peak meters (LUFS)", b.getMeters().integrated);
+        // Switch -6 dB -> 0 dB on a DC-like constant: the largest per-sample step in gain is small (no click).
+        MasterChain c; c.setParams (pb); c.prepare (fs);
+        std::vector<double> Lc, Rc;
+        runChain (c, [] (int, double& l, double& r) { l = r = 0.5; }, 9600, Lc, Rc);
+        c.setParams (p);
+        Lc.clear(); Rc.clear();
+        runChain (c, [] (int, double& l, double& r) { l = r = 0.5; }, 24000, Lc, Rc);
+        double step = 0.0; for (size_t i = 1; i < Lc.size(); ++i) step = std::max (step, std::abs (Lc[i] - Lc[i - 1]));
+        const double t90 = [&] { for (size_t i = 0; i < Lc.size(); ++i) if (Lc[i] > 0.5 * dbToGain (-0.6)) return 1000.0 * i / fs; return -1.0; }();
+        check (step < 0.5 * 1e-3, "preview gain change is smoothed: largest sample step (of 0.5)", step);
+        check (t90 > 50.0 && t90 < 400.0, "preview fade reaches -0.6 dB of the new gain in (ms)", t90);
+    }
+}
+
+// Per-band stereo width (Stereo module) and Safe Width.
+static void testPerBandWidth()
+{
+    const double fs = 48000.0;
+    auto stereoOnly = [] { auto p = allOff(); p.stereoOn = true; p.monoBassOn = false; return p; };
+    // Amplitude of the output's side (or mid) at `freq` for a side-only (or mid-only) sine input.
+    auto level = [&] (const ChainParams& p, double freq, bool sideIn, bool sideOut)
+    {
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs, skip = n / 2;
+        runChain (c, [&] (int i, double& l, double& r) { const double x = 0.25 * std::sin (2 * kPi * freq / fs * i); l = x; r = sideIn ? -x : x; }, n, L, R, skip);
+        double sc = 0, ss = 0;
+        const size_t len = (size_t) (n - skip); // whole number of cycles for every test frequency
+        for (size_t i = 0; i < len; ++i)
+        {
+            const double y = sideOut ? 0.5 * (L[i] - R[i]) : 0.5 * (L[i] + R[i]);
+            const double ph = 2 * kPi * freq / fs * (double) (i + (size_t) skip);
+            sc += y * std::cos (ph); ss += y * std::sin (ph);
+        }
+        return gainToDb (2.0 * std::hypot (sc, ss) / (double) len / 0.25, -300.0);
+    };
+    const double freqs[] { 40.0, 150.0, 250.0, 600.0, 2000.0, 4000.0, 7000.0, 15000.0 };
+
+    // 1) Band split forced on (a width a hair off 100 %): side and mid both stay flat.
+    {
+        auto p = stereoOnly(); p.bandWidth = { 1.0, 1.0, 1.0 + 1e-9 };
+        double worstS = 0, worstM = 0;
+        for (double f : freqs)
+        {
+            worstS = std::max (worstS, std::abs (level (p, f, true, true)));
+            worstM = std::max (worstM, std::abs (level (p, f, false, false)));
+        }
+        check (worstS < 0.01, "per-band width: bands at 100 % sum flat, side 40 Hz-15 kHz (worst dB)", worstS);
+        check (worstM < 0.01, "per-band width: mid stays flat through the matching allpass (worst dB)", worstM);
+        // All three bands at 150 % = the overall Width at 150 %.
+        p.bandWidth = { 1.5, 1.5, 1.5 };
+        double worst150 = 0;
+        for (double f : freqs) worst150 = std::max (worst150, std::abs (level (p, f, true, true) - gainToDb (1.5)));
+        check (worst150 < 0.01, "per-band width: all bands at 150 % = +3.52 dB side, flat (worst error dB)", worst150);
+    }
+    // 2) Low Width 0 %: the lows go mono, the highs keep their width, the mid is untouched.
+    {
+        auto p = stereoOnly(); p.bandWidth = { 0.0, 1.0, 1.0 };
+        const double s60 = level (p, 60.0, true, true), s8k = level (p, 8000.0, true, true), m60 = level (p, 60.0, false, false);
+        check (s60 < -40.0, "Low Width 0 %: 60 Hz side removed (dB)", s60);
+        check (std::abs (s8k) < 0.05, "Low Width 0 %: 8 kHz side unchanged (dB)", s8k);
+        check (std::abs (m60) < 0.01, "Low Width 0 %: 60 Hz mid unchanged (dB)", m60);
+        p.bandWidth = { 1.0, 1.0, 2.0 };
+        const double h12k = level (p, 12000.0, true, true), h100 = level (p, 100.0, true, true);
+        check (std::abs (h12k - gainToDb (2.0)) < 0.05 && std::abs (h100) < 0.1, "High Width 200 %: +6 dB side at 12 kHz, 100 Hz unchanged (12k dB)", h12k);
+    }
+    // 3) Safe Width: decorrelated noise at 200 % width.
+    auto corrRun = [&] (bool safe, double inCorr, double& worstWin, std::vector<double>* outL = nullptr)
+    {
+        auto p = stereoOnly(); p.width = 2.0; p.safeWidth = safe;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::mt19937 rng (5); std::normal_distribution<double> nd (0.0, 0.1);
+        const double a = std::sqrt (std::max (0.0, inCorr)), b = std::sqrt (1.0 - std::max (0.0, inCorr));
+        std::vector<double> L, R;
+        const int n = (int) fs * 4, skip = (int) fs;
+        runChain (c, [&] (int i, double& l, double& r)
+        {
+            // The level jumps by 10 dB every 0.5 s, so the detector has to follow.
+            const double env = (i / 24000) % 2 ? 1.0 : 0.3;
+            const double common = nd (rng);
+            l = env * (a * common + b * nd (rng)); r = env * (a * common + b * nd (rng));
+        }, n, L, R, skip);
+        double xy = 0, xx = 0, yy = 0; worstWin = 1.0;
+        for (size_t i = 0; i < L.size(); ++i)
+        {
+            xy += L[i] * R[i]; xx += L[i] * L[i]; yy += R[i] * R[i];
+            if ((i + 1) % 4800 == 0) { worstWin = std::min (worstWin, xy / std::sqrt (xx * yy + 1e-30)); xy = xx = yy = 0; }
+        }
+        if (outL) *outL = L;
+    };
+    {
+        double wOff, wOn;
+        corrRun (false, 0.0, wOff); corrRun (true, 0.0, wOn);
+        check (wOff < -0.5, "Safe Width off: 200 % width on decorrelated noise, worst 100 ms correlation", wOff);
+        check (wOn > -0.05, "Safe Width on: worst 100 ms correlation stays >= ~0", wOn);
+        // A mono-safe widening (input correlation 0.8, still positive at 200 %) is left untouched.
+        std::vector<double> a, b; double w1, w2;
+        corrRun (false, 0.8, w1, &a); corrRun (true, 0.8, w2, &b);
+        double diff = 0; for (size_t i = 0; i < a.size(); ++i) diff = std::max (diff, std::abs (a[i] - b[i]));
+        check (diff < 1e-12, "Safe Width leaves a mono-safe widening alone (max sample difference)", diff);
+    }
+    // 4) Defaults are bit-exact: band widths moved away and back (and Safe Width on then off)
+    //    return to exactly the default output.
+    {
+        auto p = allOff(); p.stereoOn = true; // stock Stereo defaults (Width 100 %, Mono Bass on); limiter off so no other state lingers
+        MasterChain ref, mod;
+        ref.setParams (p); ref.prepare (fs); mod.setParams (p); mod.prepare (fs);
+        std::mt19937 rng (3); std::normal_distribution<double> nd (0.0, 0.2);
+        std::vector<double> L (256), R (256), L2 (256), R2 (256);
+        double err = 0;
+        for (int done = 0, blk = 0; done < (int) fs * 3; done += 256, ++blk)
+        {
+            auto q = p;
+            if (done < (int) fs) { q.bandWidth = { 0.5, 1.3, 1.8 }; q.safeWidth = true; }
+            mod.setParams (q);
+            for (int i = 0; i < 256; ++i) { L[(size_t) i] = nd (rng); R[(size_t) i] = 0.5 * L[(size_t) i] + nd (rng); }
+            L2 = L; R2 = R;
+            ref.process (L.data(), R.data(), 256); mod.process (L2.data(), R2.data(), 256);
+            if (done > (int) fs * 2)
+                for (int i = 0; i < 256; ++i) err = std::max ({ err, std::abs (L[(size_t) i] - L2[(size_t) i]), std::abs (R[(size_t) i] - R2[(size_t) i]) });
+        }
+        check (err == 0.0, "per-band width back at 100 % and Safe Width off: bit-exact default output", err);
+    }
+}
+
+// v1.6 Compressor, verbatim, to prove the Classic style is bit-exact with it.
+namespace legacy {
+class Compressor
+{
+public:
+    void prepare (double sr) { sampleRate = sr; reset(); }
+    void reset() { yL = yF = yS = 0.0; rmsState = 0.0; }
+
+    void setParams (double thresholdDb, double ratio, double kneeDb, double attackMs, double releaseMs,
+                    double rmsMs = 0.0, bool programDependentRelease = false) noexcept
+    {
+        thr = thresholdDb;
+        slope = 1.0 - 1.0 / std::max (1.0, ratio);
+        knee = std::max (0.0, kneeDb);
+        aA = msToCoef (attackMs, sampleRate);
+        aR = msToCoef (releaseMs, sampleRate);
+        aRms = msToCoef (rmsMs, sampleRate);
+        autoRel = programDependentRelease;
+        // Program-dependent ("auto") release uses two envelopes:
+        //   fast: normal attack, release at 1/3 of the setting, so transients recover quickly;
+        //   slow: 15x slower attack and 4x slower release, so it tracks the sustained level.
+        // The gain reduction is the larger of the two. A drum hit dips briefly and
+        // comes straight back, while a dense passage settles into steady reduction
+        // instead of pumping.
+        aRFast = msToCoef (releaseMs / 3.0, sampleRate);
+        aASlow = msToCoef (attackMs * 15.0 + 50.0, sampleRate);
+        aRSlow = msToCoef (releaseMs * 4.0, sampleRate);
+    }
+
+    // Static curve: gain reduction in dB (>= 0) for an input level in dB.
+    double staticReduction (double xdb) const noexcept
+    {
+        const double over = xdb - thr;
+        if (knee > 0.0 && 2.0 * std::abs (over) <= knee)
+        {
+            const double t = over + knee * 0.5;
+            return slope * t * t / (2.0 * knee);
+        }
+        return over > 0.0 ? slope * over : 0.0;
+    }
+
+    // Takes the linear detector input (the stereo-linked peak) and returns the linear gain.
+    inline double process (double detector) noexcept
+    {
+        double level = std::abs (detector);
+        if (aRms > 0.0)
+        {
+            rmsState = undenorm (level * level + (rmsState - level * level) * aRms);
+            level = std::sqrt (rmsState * 2.0); // a sine's RMS reads as its peak, so thresholds stay comparable
+        }
+        const double xL = staticReduction (gainToDb (level, -200.0));
+        if (! autoRel)
+        {
+            yL = xL > yL ? aA * yL + (1.0 - aA) * xL : aR * yL + (1.0 - aR) * xL;
+            yL = undenorm (yL);
+        }
+        else
+        {
+            yF = xL > yF ? aA * yF + (1.0 - aA) * xL : aRFast * yF + (1.0 - aRFast) * xL;
+            yS = xL > yS ? aASlow * yS + (1.0 - aASlow) * xL : aRSlow * yS + (1.0 - aRSlow) * xL;
+            yF = undenorm (yF); yS = undenorm (yS);
+            yL = std::max (yF, yS);
+        }
+        lastGain = std::exp (-yL * 0.11512925464970229); // dB -> linear
+        return lastGain;
+    }
+
+    double getReductionDb() const noexcept { return yL; }
+    double getLastGain() const noexcept { return lastGain; }
+
+private:
+    double sampleRate = 44100.0;
+    double lastGain = 1.0;
+    double thr = 0.0, slope = 0.0, knee = 6.0;
+    double aA = 0.0, aR = 0.0, aRms = 0.0, aRFast = 0.0, aASlow = 0.0, aRSlow = 0.0;
+    bool autoRel = false;
+    double yL = 0.0, yF = 0.0, yS = 0.0, rmsState = 0.0;
+};
+} // namespace legacy
+
+// Glue styles: Classic bit-exact with v1.6; every style settles at the static
+// curve's reduction; Smooth distorts a 50 Hz tone less than Classic at the same GR.
+static void testGlueStyles()
+{
+    const double fs = 48000.0;
+    {
+        // Classic against the verbatim v1.6 compressor, on noise with changing settings.
+        std::mt19937 rng (7);
+        std::normal_distribution<double> nd (0.0, 0.3);
+        bool exact = true;
+        for (bool autoRel : { false, true })
+        {
+            Compressor c; legacy::Compressor ref;
+            c.prepare (fs); ref.prepare (fs);
+            for (int i = 0; i < 96000; ++i)
+            {
+                if (i % 32 == 0)
+                {
+                    const double thr = -30.0 + 10.0 * std::sin (i * 1e-4), rel = 100.0 + 50.0 * std::sin (i * 3e-5);
+                    c.setParams (thr, 3.0, 6.0, 10.0, rel, 5.0, autoRel, Compressor::classic);
+                    ref.setParams (thr, 3.0, 6.0, 10.0, rel, 5.0, autoRel);
+                }
+                const double x = nd (rng) * (i % 20000 < 10000 ? 1.0 : 0.05);
+                exact &= c.process (x) == ref.process (x) && c.getReductionDb() == ref.getReductionDb();
+            }
+        }
+        check (exact, "glue Classic style bit-exact with the v1.6 compressor (1 = yes)", exact ? 1.0 : 0.0);
+    }
+
+    // Step response: 1 kHz tone 12 dB over a -24 dB threshold, ratio 4 -> 9 dB static GR.
+    const char* names[] { "Classic", "Smooth", "Punch" };
+    double t90[3] {}, rel90[3] {};
+    for (int st = 0; st < 3; ++st)
+    {
+        Compressor c; c.prepare (fs);
+        c.setParams (-24.0, 4.0, 6.0, 10.0, 150.0, 5.0, false, st);
+        double gr = 0, peakGr = 0; int onset = -1, off = -1;
+        const int n = (int) (fs * 3);
+        for (int i = 0; i < n; ++i)
+        {
+            const double a = i < 2 * (int) fs ? dbToGain (-12.0) : 0.0;
+            c.process (a * std::sin (2 * kPi * 1000.0 / fs * i));
+            const double y = c.getReductionDb();
+            if (i < 2 * (int) fs)
+            {
+                if (onset < 0 && y > 0.9 * 9.0) onset = i;
+                if (i > (int) fs) { gr += y; peakGr = std::max (peakGr, y); }
+            }
+            else if (off < 0 && y < 0.9) off = i - 2 * (int) fs;
+        }
+        gr /= fs - 1.0;
+        t90[st] = onset / fs * 1000.0; rel90[st] = off / fs * 1000.0;
+        check (std::abs (gr - 9.0) < 0.5, std::string ("glue ") + names[st] + ": steady GR on a +12 dB step (want 9 dB)", gr);
+        check (peakGr < 10.0, std::string ("glue ") + names[st] + ": no GR overshoot after settling (dB)", peakGr);
+        std::printf ("       %s: 90%% of GR after %.1f ms, release to 10%% after %.0f ms\n", names[st], t90[st], rel90[st]);
+    }
+    {
+        // Smooth's release adapts: after a short burst it lets go faster than after a sustained passage.
+        auto releaseAfter = [&] (double burstMs)
+        {
+            Compressor c; c.prepare (fs);
+            c.setParams (-24.0, 4.0, 6.0, 10.0, 150.0, 5.0, false, Compressor::smooth);
+            const int on = (int) (burstMs * 0.001 * fs);
+            double peak = 0;
+            for (int i = 0; i < on; ++i) { c.process (0.25 * std::sin (2 * kPi * 1000.0 / fs * i)); peak = std::max (peak, c.getReductionDb()); }
+            for (int i = 0; i < (int) fs * 3; ++i) { c.process (0.0); if (c.getReductionDb() < 0.5 * peak) return 1000.0 * i / fs; }
+            return 3000.0;
+        };
+        const double shortRel = releaseAfter (40.0), longRel = releaseAfter (2000.0);
+        std::printf ("       Smooth: time to half GR after a 40 ms burst %.0f ms, after 2 s %.0f ms\n", shortRel, longRel);
+        check (shortRel < 0.6 * longRel, "glue Smooth release faster after a transient than after a sustained passage (ms)", shortRel);
+    }
+    check (t90[2] > 1.5 * t90[0], "glue Punch attacks slower than Classic (ms to 90% GR)", t90[2]);
+    check (rel90[2] < 0.75 * rel90[0], "glue Punch releases faster than Classic (ms to 10% GR)", rel90[2]);
+
+    // 50 Hz tone, fast settings (where gain ripple shows): THD at matched reduction.
+    auto run50 = [&] (int st, double thr, double& grOut)
+    {
+        Compressor c; c.prepare (fs);
+        c.setParams (thr, 4.0, 6.0, 5.0, 60.0, 5.0, false, st);
+        const int n = (int) fs * 3, start = (int) fs * 2;
+        std::vector<double> y;
+        double gr = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double x = 0.5 * std::sin (2 * kPi * 50.0 / fs * i);
+            const double g = c.process (x);
+            if (i >= start) { y.push_back (x * g); gr += c.getReductionDb(); }
+        }
+        grOut = gr / (double) y.size();
+        auto amp = [&] (double f)
+        {
+            double sc = 0, ss = 0;
+            for (size_t k = 0; k < y.size(); ++k)
+            {
+                const double ph = 2 * kPi * f / fs * (double) (k + (size_t) start);
+                sc += y[k] * std::cos (ph); ss += y[k] * std::sin (ph);
+            }
+            return std::sqrt (sc * sc + ss * ss);
+        };
+        double h = 0;
+        for (int k = 2; k <= 12; ++k) { const double a = amp (50.0 * k); h += a * a; }
+        return 100.0 * std::sqrt (h) / amp (50.0);
+    };
+    double grC = 0;
+    const double thdC = run50 (Compressor::classic, -16.0, grC);
+    double thd[3] { thdC, 0, 0 }, grs[3] { grC, 0, 0 };
+    for (int st = 1; st < 3; ++st)
+    {
+        // Find the threshold that gives the same average reduction as Classic.
+        double lo = -40.0, hi = 0.0, gr = 0;
+        for (int it = 0; it < 30; ++it)
+        {
+            const double mid = 0.5 * (lo + hi);
+            thd[st] = run50 (st, mid, gr);
+            (gr > grC ? lo : hi) = mid;
+        }
+        grs[st] = gr;
+    }
+    for (int st = 0; st < 3; ++st)
+        std::printf ("       50 Hz, ratio 4, 5/60 ms: %s THD %.3f %% at %.2f dB GR\n", names[st], thd[st], grs[st]);
+    check (std::abs (grs[1] - grC) < 0.1, "glue Smooth GR matched to Classic for the THD test (dB)", grs[1]);
+    check (thd[1] < 0.5 * thdC, "glue Smooth THD on 50 Hz below half of Classic's (%)", thd[1]);
+    check (thd[2] < thdC, "glue Punch THD on 50 Hz below Classic's (peak hold) (%)", thd[2]);
+
+    // Chain level: the style menu reaches the glue compressor and its meter.
+    for (int st = 0; st < 3; ++st)
+    {
+        MasterChain c; auto p = allOff();
+        p.compOn = true; p.compStyle = st; p.compThreshDb = -24.0; p.compRatio = 4.0;
+        c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.25 * std::sin (2 * kPi * 1000.0 / fs * i); }, (int) fs * 2, L, R, (int) fs);
+        check (std::abs (c.getMeters().compGrDb - 9.0) < 0.6, std::string ("chain glue ") + names[st] + ": meter reads ~9 dB GR", c.getMeters().compGrDb);
+    }
+}
+
+// Dynamic EQ per-band Mid / Side mode and Boost-below direction.
+static void testDynEqModes()
+{
+    const double fs = 48000.0;
+    auto run = [&] (int mode, bool below, double ampDb, bool sideOnly, std::vector<double>& L, std::vector<double>& R, bool dynOn = true)
+    {
+        MasterChain c; auto p = allOff();
+        p.dynOn = dynOn; p.dynHz = { 3000.0, 3000.0 }; p.dynQ = { 2.0, 2.0 };
+        p.dynThreshDb = { -30.0, 0.0 }; p.dynRangeDb = { -6.0, 0.0 };
+        p.dynMode = { mode, 0 }; p.dynBelow = { below, false };
+        c.setParams (p); c.prepare (fs);
+        const double a = dbToGain (ampDb);
+        std::mt19937 rng (3); std::normal_distribution<double> nd (0.0, 0.05);
+        runChain (c, [&] (int i, double& l, double& r)
+                  {
+                      const double x = a * std::sin (2 * kPi * 3000.0 / fs * i);
+                      if (sideOnly) { l = x; r = -x; } else { const double n = nd (rng); l = x + n; r = x + n; }
+                  }, (int) fs, L, R, (int) fs / 2);
+        return rmsDb (L) - gainToDb (a / std::sqrt (2.0));
+    };
+    {
+        // Side mode on a mono signal: bit-exact with the module off.
+        std::vector<double> L, R, L0, R0;
+        run (2, false, -6.0, false, L, R);
+        run (2, false, -6.0, false, L0, R0, false);
+        bool same = L == L0 && R == R0;
+        check (same, "dyn EQ Side mode leaves a loud mono signal bit-exact (1 = yes)", same ? 1.0 : 0.0);
+    }
+    std::vector<double> L, R;
+    const double sideCut = run (2, false, -6.0, true, L, R);
+    check (sideCut < -5.0 && sideCut > -6.5, "dyn EQ Side mode cuts a loud side-only tone by ~range (dB)", sideCut);
+    bool antiphase = true; for (size_t i = 0; i < L.size(); ++i) antiphase &= std::abs (L[i] + R[i]) < 1e-12;
+    check (antiphase, "dyn EQ Side mode keeps side-only content side-only (1 = yes)", antiphase ? 1.0 : 0.0);
+    L.clear(); R.clear();
+    const double midOnSide = run (1, false, -6.0, true, L, R);
+    check (std::abs (midOnSide) < 0.01, "dyn EQ Mid mode leaves side-only content untouched (dB)", midOnSide);
+    L.clear(); R.clear();
+    const double stereoSide = run (0, false, -6.0, true, L, R);
+    check (stereoSide < -5.0, "dyn EQ Stereo mode still cuts side content (dB)", stereoSide);
+
+    // Boost below: a quiet in-band tone rises by |range|, a loud one is untouched.
+    auto tone = [&] (bool below, double ampDb)
+    {
+        MasterChain c; auto p = allOff();
+        p.dynOn = true; p.dynHz = { 3000.0, 3000.0 }; p.dynQ = { 2.0, 2.0 };
+        p.dynThreshDb = { -30.0, 0.0 }; p.dynRangeDb = { -6.0, 0.0 }; p.dynBelow = { below, false };
+        c.setParams (p); c.prepare (fs);
+        const double a = dbToGain (ampDb);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = a * std::sin (2 * kPi * 3000.0 / fs * i); }, (int) fs, L, R, (int) fs / 2);
+        return rmsDb (L) - gainToDb (a / std::sqrt (2.0));
+    };
+    const double quietUp = tone (true, -50.0), loudUp = tone (true, -6.0);
+    check (quietUp > 5.5 && quietUp < 6.05, "dyn EQ Boost below: quiet in-band tone raised by ~|range| (dB)", quietUp);
+    check (std::abs (loudUp) < 0.05, "dyn EQ Boost below: loud in-band tone untouched (dB)", loudUp);
+}
+
 int main()
 {
     testHalfband();
@@ -903,6 +1509,11 @@ int main()
     testCopiesListenLive();
     testAutoMatchLogic();
     testCleanDriveAndRobustness();
+    testLimiterStyles();
+    testStreamingPreview();
+    testPerBandWidth();
+    testGlueStyles();
+    testDynEqModes();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

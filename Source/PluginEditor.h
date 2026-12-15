@@ -38,7 +38,7 @@ class Toggle : public juce::Component
 {
 public:
     Toggle (mbp::APVTS& s, const juce::String& paramId, const juce::String& label);
-    void resized() override { button.setBounds (getLocalBounds().withSizeKeepingCentre (getWidth() - 4, 24)); }
+    void resized() override { button.setBounds (getLocalBounds().withSizeKeepingCentre (getWidth() - 4, juce::jmin (24, getHeight()))); }
 
 private:
     juce::ToggleButton button;
@@ -85,6 +85,8 @@ public:
     void addChoice (const juce::String& id, const juce::String& label);
     void addSpacer();
     void setHeaderComponent (std::unique_ptr<juce::Component> c, int width);
+    // A parameter toggle in the title bar (follows the copy being shown).
+    void setHeaderToggle (const juce::String& id, const juce::String& label, int width);
     void setRemoved (bool r) { if (r != removed) { removed = r; setAlpha (r ? 0.55f : 1.0f); repaint(); } }
     // Show the effect's first or second copy (rebuilds the controls with that copy's parameters).
     void setCopy (int copy);
@@ -110,6 +112,7 @@ private:
     std::vector<std::unique_ptr<juce::Component>> items;
     std::unique_ptr<juce::Component> header;
     int headerW = 0;
+    juce::String headerToggleId, headerToggleLabel;
     bool removed = false;
 };
 
@@ -253,6 +256,7 @@ private:
     juce::TextButton saveButton { "Save" }, undoButton { "Undo" }, redoButton { "Redo" };
     std::array<juce::TextButton, 4> snapButtons;
     juce::TextButton bypassButton { "Bypass" }, deltaButton { "Delta" }, monoButton { "Mono" }, sideButton { "Side" };
+    juce::ComboBox previewBox; // streaming preview (monitoring only)
     juce::Array<juce::File> userPresetFiles;
     std::unique_ptr<juce::AlertWindow> saveDialog;
 
