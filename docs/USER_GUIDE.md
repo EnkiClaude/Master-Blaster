@@ -87,7 +87,11 @@ Every section has an **ON** button in its top-right corner. Turning a section of
 It only changes *tone*, not loudness. Press **Learn match** again later to refine it. Loading a factory preset keeps your learned match.
 
 ### Stereo: width and a solid low end
-* **Width:** 100% = unchanged. Above 100% widens, below narrows. Go easy: past about 120% can sound phasey on phones.
+* **Low Width / Mid Width / High Width:** how wide the lows (below 250 Hz), the mids (250 Hz – 4 kHz) and the highs (above 4 kHz) are. 100% = unchanged, 0% = mono, 200% = twice as wide. Only the sides change, so the mono sound (and your vocal, kick and bass in the centre) is untouched.
+  * Want more air and space without a wobbly low end? Try **High Width 120–130%** and leave the others at 100%.
+  * Bass feels smeared? Lower **Low Width**.
+* **Width:** turns all the sides up or down together. 100% = unchanged. Go easy: past about 120% can sound phasey on phones.
+* **Safe Width** (button in the title bar): if extra width would make the song sound hollow or cancel out in mono (the Correlation meter going below 0), it smoothly holds the extra width back. It never narrows what was already in your mix. Off by default.
 * **Mono Bass:** makes everything below *Mono Below* (around 120 Hz) mono. This tightens the low end and is safer for clubs and vinyl. Keep it on.
 
 ### Multiband: control the lows, mids and highs separately
@@ -102,7 +106,9 @@ For example, stop the bass from jumping out, or tame harsh highs only when they 
 Two bands that cut a frequency only while it's too loud. Good for harsh cymbals (around 3–7 kHz), sharp "S" sounds (6–8 kHz) or boomy notes (100–250 Hz).
 * **Freq / Q:** where, and how wide.
 * **Thr:** when it starts working.
-* **Range:** the most it can cut.
+* **Range:** the most it can cut (or, with Boost, lift).
+* **Mode:** *Stereo* works on the whole signal. *Mid* works only on the centre (vocals, kick, bass). *Side* works only on the edges. Example: harsh cymbals that only bite in the sides: set the band to *Side* at about 4–6 kHz, and the vocal stays untouched.
+* **Action:** *Cut* (default) turns the band down while it's louder than **Thr**. *Boost* lifts the band while it's *quieter* than **Thr**, by up to the Range amount, for example a little air (10–12 kHz) on soft passages. The band's meter shows a lift as **+** with a teal bar.
 
 ### Glue Comp: make the mix feel like one piece
 A gentle compressor for the whole mix.
@@ -111,6 +117,7 @@ A gentle compressor for the whole mix.
 * **Auto Rel:** adapts the release to the music. Recommended.
 * **Auto Gain:** keeps the volume the same as you add compression, so you judge the sound, not the level.
 * **SC HPF:** stops the kick and bass from making the whole mix pump. Leave around 90 Hz.
+* **Style:** *Classic* (default) is the original Glue Comp. *Smooth* is the most transparent: it listens to the average level, eases in gradually and adapts its release by itself, and it keeps bass cleaner. Try 1–2 dB of reduction at 2:1. *Punch* waits a little longer before clamping down and lets go faster, so drum hits keep their snap.
 
 ### Saturate: warmth and density
 Gentle analogue-style saturation.
@@ -128,7 +135,14 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 ### Limiter: final loudness and safety
 * **Drive:** **this is your loudness knob.** More drive is louder, but too much squashes the life out of the song. Auto Match sets it for you.
 * **Ceiling:** the absolute maximum output level. **−1.0 dBTP** is the safe value for streaming; don't go above −0.3. **If your master is louder than −14 LUFS, use −2 dBTP.** Loud masters gain about 1 dB of peak level when Spotify, Apple Music or YouTube convert them to AAC/MP3/Opus. At −2 dBTP they stay clean. The meter shows an orange reminder when this applies, and the loud presets already use −2.
-* **Release / Auto Rel:** leave Auto Rel on.
+* **Style:** the limiter's character.
+  * **Clean** (default for new sessions): the most transparent. It holds the gain steady through bass notes instead of wobbling with them, which removes almost all of the low-end distortion a limiter adds. It is a little less loud at the same Drive, and Auto Match makes up for that.
+  * **Punchy:** recovers faster and lets more of each drum hit through.
+  * **Loud:** the fastest and densest, for the loudest masters. It adds more distortion, so listen carefully.
+  * **Classic:** the limiter from Master Blaster 1.6 and earlier. Sessions saved with those versions keep using it, so they sound exactly as before.
+* **Release / Auto Rel:** leave Auto Rel on. With Auto Rel off, the limiter uses the Release time exactly.
+* **Link:** how much the left and right channels are limited together. 100% (default) keeps the stereo image rock steady. Lower values are a little louder and wider, but a loud hit on one side can make the image shift.
+* **Transients:** keeps more of each drum hit's attack by turning it down later and faster. Punchier, with a bit more distortion on bass-heavy songs. The Ceiling is still guaranteed.
 * **Lookahead:** 2 ms is a good default. Longer is smoother on drums but adds a little delay.
 * **True Peak:** keep on. It catches peaks that occur *between* samples, which would otherwise distort after MP3/AAC conversion.
 * **Live:** lowest-latency mode (about 0.5 ms) for recording or performing through Master Blaster. It uses a simpler sample-peak limiter and switches off oversampling, so **turn it off before you export** your final master.
@@ -175,6 +189,23 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 * **Dashed orange:** your learned Match EQ.
 
 ---
+
+### Streaming: how loud will it really play?
+Streaming services play every song at about the same loudness. If your master is louder than their target, they turn it **down**, so the extra loudness buys you nothing (and costs you punch).
+* The **STREAMING** list in the right column shows, for each service, how many dB it will turn this master down (a minus number) or up (a plus number). It's worked out from the **Integrated** loudness and the **True Peak**, so press **Reset** and play the whole song first. "--" means nothing has been measured yet.
+* The **Preview** menu at the top (left of Bypass) lets you **hear** the master at the level a service will play it. Pick *Spotify*, then play a commercial song on Spotify and compare: now you're comparing sound, not volume.
+* While a preview is on, the menu turns orange and a banner says **PREVIEW ON - turn off before export**. If you export with it on, your file is turned down too. It's never saved, so reopening a project always starts with it off.
+
+The figures are estimates from each service's published or widely reported settings (normal volume setting, normalisation on). Services change them now and then.
+
+| Service | Reference | Turns quiet songs up? |
+|---|---|---|
+| Spotify | −14 LUFS | yes, but only until the peaks reach −1 dBTP |
+| Apple Music | −16 LUFS (Sound Check) | yes, limited by peak headroom |
+| YouTube | −14 LUFS | no, only turns down |
+| Amazon Music | about −14 LUFS | no, only turns down |
+| Tidal | −14 LUFS | no, only turns down |
+| Deezer | −15 LUFS | no, only turns down |
 
 ## 6. Handy extras
 * **A / B / C / D:** four snapshots of all settings. Click a letter to store the current settings there and switch. Great for comparing two ideas.
