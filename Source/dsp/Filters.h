@@ -228,6 +228,7 @@ public:
         a3 = g * a2;
     }
     void reset() noexcept { for (auto& s : st) s = {}; }
+    void resetChannel (int ch) noexcept { st[(size_t) ch] = {}; }
 
     // Band-pass (unity peak) of channel ch; updates the filter state.
     inline double bandpass (int ch, double v0) noexcept
