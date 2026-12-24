@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "dsp/MasterChain.h"
+#include "dsp/Targets.h"
 #include <map>
 
 namespace mbp
@@ -11,6 +12,12 @@ inline const juce::StringArray lookaheadChoices { "0.5 ms", "1 ms", "2 ms", "3 m
 inline constexpr double lookaheadMs[] { 0.5, 1.0, 2.0, 3.0, 5.0 };
 inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped" };
 inline const juce::StringArray msChoices { "Stereo", "Mid", "Side" };
+inline juce::StringArray genreChoices()
+{
+    juce::StringArray a;
+    for (int g = 0; g < mb::targets::numGenres; ++g) a.add (mb::targets::profile (g).name);
+    return a;
+}
 inline const juce::StringArray clipCurveChoices { "Smooth", "Firm", "Warm" };
 inline const juce::StringArray limStyleChoices { "Classic", "Clean", "Punchy", "Loud" };
 
@@ -69,7 +76,7 @@ inline float parseValue (const juce::String& text)
 inline bool isGlobalParam (const juce::String& id)
 {
     static const juce::StringArray globals { "inGain", "limOn", "limGain", "limCeiling", "limRelease", "lookahead",
-                                             "autoRelease", "truePeak", "dither", "targetLufs", "liveMode", "dcFilter",
+                                             "autoRelease", "truePeak", "dither", "targetLufs", "genre", "liveMode", "dcFilter",
                                              "limStyle", "limLink", "limTransients" };
     return globals.contains (id) || id.startsWith ("match");
 }
@@ -208,6 +215,7 @@ inline APVTS::ParameterLayout createLayout()
     fl ("limTransients", "Transients", { 0.0f, 100.0f, 1.0f }, 0.0f, "%");
 
     fl ("targetLufs", "Target Loudness", { -24.0f, -5.0f, 0.1f }, -14.0f, "LUFS");
+    ch ("genre", "Genre", genreChoices(), 0);
     bo ("liveMode", "Live Mode", false);
     bo ("dcFilter", "DC Filter", true);
     }
@@ -392,6 +400,7 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither." },
         { "liveMode", "Live mode: lowest latency (about 0.5 ms) for tracking or performing through the master bus. Uses a sample-peak limiter (inter-sample peaks aren't caught) and turns off oversampling. Switch it off before exporting." },
         { "targetLufs", "Integrated loudness target for Auto Match. Streaming: -14, Apple: -16, broadcast: -23." },
+        { "genre", "The music's genre. Used to check whether the master's dynamics (PLR and LRA) are in the usual range for that style. Changes no sound." },
     };
     if (auto it = tips.find (id); it != tips.end()) return it->second;
     if (id.startsWith ("band"))

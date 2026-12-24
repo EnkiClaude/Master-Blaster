@@ -208,7 +208,10 @@ private:
 
     MasterBlasterProcessor& proc;
     Knob target;
-    juce::TextButton matchButton { "Auto Match" }, resetButton { "Reset" }, reportButton { "Save report" };
+    juce::TextButton matchButton { "Auto Match" }, resetButton { "Reset" }, reportButton { "Save report" }, targetsButton;
+    void showTargetsMenu();
+    void updateTargetsButton();
+    int shownGenre = -1;
     std::unique_ptr<juce::FileChooser> reportChooser;
     void saveReport();
     struct Disp { float in = -150, out = -150, tp = -150, comp = 0, lim = 0, clip = 0, makeup = 0, match = 0, m = -150, s = -150, i = -150, lra = 0, corr = 1, psr = 0, psrMin = 0, stMax = -150; bool psrValid = false; } d;

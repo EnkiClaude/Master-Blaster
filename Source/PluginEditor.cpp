@@ -938,7 +938,65 @@ MeterPanel::MeterPanel (MasterBlasterProcessor& p) : proc (p), target (p.state, 
         else proc.autoMatch.start();
     };
     resetButton.onClick = [this] { proc.requestLoudnessReset(); status = "Integrated reset"; };
+    addAndMakeVisible (targetsButton);
+    targetsButton.setTooltip ("Pick a loudness target for a platform, or your genre. A genre sets its typical loudness "
+                              "and lets the meters and Auto Match check whether the dynamics are in the usual range.");
+    targetsButton.onClick = [this] { showTargetsMenu(); };
+    updateTargetsButton();
     startTimerHz (30);
+}
+
+void MeterPanel::updateTargetsButton()
+{
+    const int g = (int) proc.state.getRawParameterValue ("genre")->load();
+    targetsButton.setButtonText (g > 0 ? String ("Genre: ") + mb::targets::profile (g).name : String ("Targets / genre..."));
+}
+
+void MeterPanel::showTargetsMenu()
+{
+    struct Item { const char* label; float lufs; };
+    static const Item platforms[] = {
+        { "Streaming (Spotify, YouTube, Tidal, Amazon): -14 LUFS", -14.0f },
+        { "Apple Music: -16 LUFS", -16.0f },
+        { "Broadcast (EBU R128): -23 LUFS", -23.0f },
+        { "Loud CD / download: -9 LUFS", -9.0f },
+        { "Club / DJ: -8 LUFS", -8.0f },
+    };
+    PopupMenu m;
+    m.addSectionHeader ("Platform target");
+    int id = 1;
+    for (const auto& it : platforms) m.addItem (id++, it.label);
+    m.addSectionHeader ("Genre (sets its typical loudness and checks the dynamics)");
+    const int cur = (int) proc.state.getRawParameterValue ("genre")->load();
+    for (int g = 1; g < mb::targets::numGenres; ++g)
+    {
+        const auto& p = mb::targets::profile (g);
+        m.addItem (100 + g, String (p.name) + ": " + String (p.targetLufs, 0) + " LUFS", true, g == cur);
+    }
+    m.addSeparator();
+    m.addItem (100, "No genre", true, cur == 0);
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&targetsButton),
+                     [safe = SafePointer<MeterPanel> (this)] (int r)
+    {
+        if (safe == nullptr || r == 0) return;
+        auto set = [&] (const char* pid, float plain)
+        {
+            auto* p = safe->proc.state.getParameter (pid);
+            const auto range = safe->proc.state.getParameterRange (pid);
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (range.convertTo0to1 (jlimit (range.start, range.end, plain)));
+            p->endChangeGesture();
+        };
+        if (r >= 1 && r <= (int) std::size (platforms)) set ("targetLufs", platforms[r - 1].lufs);
+        else if (r >= 100)
+        {
+            const int g = r - 100;
+            set ("genre", (float) g);
+            if (g > 0) set ("targetLufs", (float) mb::targets::profile (g).targetLufs);
+        }
+        safe->updateTargetsButton();
+        safe->repaint();
+    });
 }
 
 void MeterPanel::saveReport()
@@ -960,6 +1018,7 @@ void MeterPanel::saveReport()
 void MeterPanel::timerCallback()
 {
     auto& m = proc.meters;
+    if (const int g = (int) proc.state.getRawParameterValue ("genre")->load(); g != shownGenre) { shownGenre = g; updateTargetsButton(); }
     auto fall = [] (float& v, float t, float rate) { v = t > v ? t : jmax (t, v - rate); };
     fall (d.in, m.inPeak.load(), 1.5f);
     fall (d.out, m.outPeak.load(), 1.5f);
@@ -1119,6 +1178,22 @@ void MeterPanel::paint (Graphics& g)
         g.setColour (d.psrValid && d.psrMin < 6.0f ? colours::accent2 : colours::text);
         g.drawText (d.psrValid ? String (d.psr, 1) + " dB (min " + String (d.psrMin, 1) + ")" : String ("--"), b, Justification::centredRight);
     }
+    if (const int genre = (int) proc.state.getRawParameterValue ("genre")->load(); genre > 0)
+    {
+        // Genre safe zone: PLR once there is a reading, LRA after 30 s of music.
+        const float secs = proc.meters.measuredSeconds.load();
+        const auto z = mb::targets::evaluate (genre, d.i > -69.0f && d.tp > -100.0f ? d.tp - d.i : -100.0,
+                                              d.i > -69.0f && secs >= 30.0f ? d.lra : -100.0);
+        using Z = mb::targets::SafeZone;
+        auto word = [] (Z::Status s) { return s == Z::inside ? "in range" : s == Z::tooDense ? "dense" : s == Z::tooOpen ? "open" : "--"; };
+        auto b = area.removeFromTop (20);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawText ("Genre check (PLR / LRA)", b, Justification::centredLeft);
+        const bool warn = z.plr == Z::tooDense || z.lra == Z::tooDense;
+        g.setColour (warn ? colours::accent2 : colours::text);
+        g.drawText (String (word (z.plr)) + " / " + word (z.lra), b, Justification::centredRight);
+    }
     if (d.i > -14.0f && proc.state.getRawParameterValue ("limCeiling")->load() > -1.95f)
     {
         auto b = area.removeFromTop (20);
@@ -1270,6 +1345,8 @@ void MeterPanel::resized()
     resetButton.setBounds (two.removeFromLeft (two.getWidth() / 2 - 3));
     two.removeFromLeft (6);
     reportButton.setBounds (two);
+    buttons.removeFromTop (6);
+    targetsButton.setBounds (buttons.removeFromTop (26));
 }
 } // namespace mbgui
 

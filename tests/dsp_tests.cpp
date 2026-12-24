@@ -1581,6 +1581,42 @@ static void testClipCurves()
     }
 }
 
+// Genre targets and the dynamics safe zone.
+static void testGenreTargets()
+{
+    using namespace mb::targets;
+    bool sane = true;
+    for (int g = 1; g < numGenres; ++g)
+    {
+        const auto& p = profile (g);
+        sane = sane && p.targetLufs >= -24.0 && p.targetLufs <= -5.0 && p.plrMin < p.plrMax && p.lraMin < p.lraMax;
+    }
+    check (sane, "genre table: targets inside the Target knob's range, windows ordered", 0);
+    check (evaluate (notSet, 3.0, 1.0).text.empty(), "no genre: no verdict", 0);
+    const auto dense = evaluate (edm, 4.5, -100.0);
+    check (dense.plr == SafeZone::tooDense && dense.lra == SafeZone::unknown && dense.text.find ("Denser") != std::string::npos,
+           "EDM at PLR 4.5 dB: too dense (LRA not measured yet)", 4.5);
+    const auto ok = evaluate (pop, 9.5, 6.0);
+    check (ok.plr == SafeZone::inside && ok.lra == SafeZone::inside && ok.text.find ("usual range") != std::string::npos,
+           "Pop at PLR 9.5 / LRA 6: in range", 9.5);
+    check (evaluate (classical, 10.0, 12.0).plr == SafeZone::tooDense, "Classical at PLR 10: too dense", 10.0);
+    check (evaluate (rock, 9.0, 1.5).lra == SafeZone::tooDense && evaluate (rock, 9.0, 1.5).text.find ("Glue") != std::string::npos,
+           "Rock with LRA 1.5: flagged as flattened", 1.5);
+    check (evaluate (pop, 14.0, 6.0).plr == SafeZone::tooOpen, "Pop at PLR 14: room for more loudness", 14.0);
+    check (profile (-3).targetLufs == -14.0 && profile (99).targetLufs == -14.0, "out-of-range genre falls back to Not set", 0);
+
+    // Auto Match's summary uses the genre's PLR window instead of the generic "very dense" note.
+    AutoMatchLogic logic; logic.start();
+    AutoMatchSettings st; st.targetLufs = -8.0; st.genre = edm; st.ceilingDb = -2.0;
+    AutoMatchMeasurement m; m.integratedLufs = -8.0; m.avgLimiterGrDb = 2.0; m.truePeakDb = -2.0; // PLR 6
+    const auto a = logic.next (m, st);
+    check (a.kind == AutoMatchAction::done && a.message.find ("usual range for EDM") != std::string::npos
+           && a.message.find ("Very dense") == std::string::npos, "Auto Match summary: EDM at PLR 6 is in range", 6.0);
+    st.genre = acoustic; st.targetLufs = -8.0; logic.start();
+    const auto b = logic.next (m, st);
+    check (b.message.find ("Denser than typical Acoustic") != std::string::npos, "Auto Match summary: acoustic at PLR 6 is too dense", 6.0);
+}
+
 int main()
 {
     testHalfband();
@@ -1608,6 +1644,7 @@ int main()
     testDynEqModes();
     testPsrCrest();
     testClipCurves();
+    testGenreTargets();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

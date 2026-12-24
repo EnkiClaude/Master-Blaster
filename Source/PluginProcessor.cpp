@@ -490,6 +490,15 @@ juce::String MasterBlasterProcessor::loudnessReport() const
       << "Peak to loudness (PLR):" << (integrated > -69.0f && tp > -100.0f ? juce::String (tp - integrated, 1) + " dB" : juce::String ("--")) << "\n"
       << "Lowest PSR (3 s):      " << (meters.psrValid.load() ? juce::String (meters.psrMin.load(), 1) + " dB" : juce::String ("--"))
       << (meters.psrValid.load() && meters.psrMin.load() < 6.0f ? "  (very dense: the loudest part is heavily limited)" : "") << "\n"
+      << [&]
+         {
+             const int genre = (int) std::lround (val ("genre"));
+             if (genre <= 0) return juce::String();
+             const auto z = mb::targets::evaluate (genre, integrated > -69.0f && tp > -100.0f ? tp - integrated : -100.0,
+                                                   integrated > -69.0f && meters.measuredSeconds.load() >= 30.0f ? (double) meters.loudnessRange.load() : -100.0);
+             return "Genre:                 " + juce::String (mb::targets::profile (genre).name)
+                    + (z.text.empty() ? juce::String() : "  (" + juce::String (z.text) + ")") + "\n";
+         }()
       << "Crest factor (3 s):    " << (meters.psrValid.load() ? juce::String (meters.crest.load(), 1) + " dB" : juce::String ("--")) << "\n\n"
       << "Ceiling:               " << juce::String (val ("limCeiling"), 1) << " dBTP"
       << (val ("liveMode") > 0.5f ? "  (Live mode was on: sample-peak limiting)" : "") << "\n"
@@ -593,6 +602,7 @@ mb::AutoMatchSettings AutoMatchRunner::currentSettings (juce::String& clipParamI
     auto val = [&st] (const juce::String& id) { return (double) st.getRawParameterValue (id)->load(); };
     mb::AutoMatchSettings s;
     s.targetLufs = val ("targetLufs");
+    s.genre = (int) std::lround (val ("genre"));
     s.ceilingDb = val ("limCeiling");
     s.drive = val ("limGain");
     const auto range = st.getParameterRange ("limGain");

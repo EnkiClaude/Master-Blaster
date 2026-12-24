@@ -161,6 +161,11 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 * **It shares the work with the Clipper.** If the Clipper is in the chain and switched on, and the limiter is working hard (more than about 3 dB), Auto Match lowers the Clipper's **Level** a little, by up to 3 dB and never below −3 dB, so the clipper shaves the sharpest peaks and the limiter works less. It then re-checks the loudness.
 * **It warns about streaming peaks.** If the result is louder than −14 LUFS and your Ceiling is above −2 dBTP, the summary suggests setting the Ceiling to −2 dBTP (see Limiter above).
 * **It tells you how it went.** For example: "On target: −14.0 LUFS (drive +6.2 dB). Limiter working moderately (2.8 dB): fine for most music." If the limiter is working hard, or the master is very dense, it says so and suggests what to try. If the target can't be reached cleanly, it stops and explains why instead of pushing harder.
+* **It knows your genre, if you tell it.** Click **Targets / genre...** under the Auto Match button:
+  * Pick a **platform** (Streaming −14, Apple Music −16, Broadcast −23, Loud CD −9, Club −8) to set the Target in one click.
+  * Or pick your **genre** (Pop, Rock / Metal, EDM / Club, Hip-hop / R&B, Acoustic / Folk, Jazz, Classical / Score, Speech / Podcast). This sets the genre's typical loudness, and Auto Match's summary then says whether the punch (PLR) is in the usual range for that style. For example, "Denser than typical Acoustic / Folk (PLR 6.0 dB, usual 10–14)".
+  * The meters show a **Genre check (PLR / LRA)** line: "in range", "dense" (orange) or "open". LRA appears after 30 seconds of music. The saved report includes the check too.
+  * These ranges are guidance from typical commercial releases, not rules. Remember that streaming services turn loud masters down to about −14 LUFS anyway, so the Streaming preview is the better guide to how loud is loud enough.
 * **It keeps going with the window closed**, and you can click **Stop Auto Match** at any time.
 * **One Undo** reverts everything it changed.
 

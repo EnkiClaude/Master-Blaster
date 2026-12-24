@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "Targets.h"
 
 namespace mb
 {
@@ -36,6 +37,7 @@ struct AutoMatchSettings
     bool clipperActive = false;    // in the chain and switched on
     double clipLevelDb = 0.0, clipLevelMin = -3.0;
     double ceilingDb = -1.0;
+    int genre = 0;                 // targets::Genre, for the dynamics safe-zone note (0 = not set)
 };
 
 struct AutoMatchAction
@@ -136,7 +138,13 @@ private:
         if (m.integratedLufs > -14.0 + kTolerance && s.ceilingDb > -2.0 + 0.05)
             r += " Louder than -14 LUFS: set Ceiling to -2 dBTP for streaming (lossy encoding pushes loud masters' peaks up by about 1 dB).";
         const double plr = m.truePeakDb - m.integratedLufs;
-        if (m.truePeakDb > -100.0 && plr < 7.0) r += " Very dense (PLR " + fmt (plr) + " dB).";
+        if (s.genre > 0 && m.truePeakDb > -100.0)
+        {
+            // Auto Match listens for a few seconds only, too short for LRA: check PLR.
+            const auto z = targets::evaluate (s.genre, plr, -100.0);
+            if (! z.text.empty()) r += " " + z.text;
+        }
+        else if (m.truePeakDb > -100.0 && plr < 7.0) r += " Very dense (PLR " + fmt (plr) + " dB).";
         return r;
     }
 };
