@@ -139,7 +139,9 @@ public:
         std::atomic<float> inPeak { -150.0f }, outPeak { -150.0f }, truePeakMax { -150.0f };
         std::atomic<float> compGr { 0.0f }, limGr { 0.0f }, bandGr[3] { { 0.0f }, { 0.0f }, { 0.0f } };
         std::atomic<float> dynGr[2] { { 0.0f }, { 0.0f } }, autoMakeup { 0.0f }, matchGain { 0.0f };
-        std::atomic<float> clip { 0.0f }, loudnessRange { 0.0f }, momentaryMax { -150.0f }, shortTermMax { -150.0f }, measuredSeconds { 0.0f };
+        std::atomic<float> clip { 0.0f }, loudnessRange { 0.0f }, momentaryMax { -150.0f }, shortTermMax { -150.0f }, measuredSeconds { 0.0f },
+                          psr { 0.0f }, psrMin { 0.0f }, crest { 0.0f };
+        std::atomic<bool> psrValid { false };
         std::atomic<float> momentary { -150.0f }, shortTerm { -150.0f }, integrated { -150.0f }, correlation { 1.0f };
     } meters;
 

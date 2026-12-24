@@ -120,6 +120,10 @@ struct ChainMeters
     double momentary = -150.0, shortTerm = -150.0, integrated = -150.0, loudnessRange = 0.0;
     double momentaryMax = -150.0, shortTermMax = -150.0, measuredSeconds = 0.0;
     double correlation = 1.0;
+    // Over the last 3 s: true peak minus short-term loudness (PSR) and true peak
+    // minus RMS (crest factor). psrMin is the lowest PSR since the last reset.
+    double psr = 0.0, psrMin = 0.0, crest = 0.0;
+    bool psrValid = false;
     long long loudnessBlocks = 0; // 100 ms sub-blocks measured so far (for the history graph)
 };
 
@@ -168,6 +172,7 @@ public:
         adoptOrder();
         matchCoef = msToCoef (3000.0, sr);
         corrDecay = msToCoef (300.0, sr);
+        psrBucketLen = std::max (1, (int) std::lround (0.1 * sr));
         previewCoef = msToCoef (100.0, sr);
         wXo[0].setup (kWidthXoLowHz, sr); wXo[1].setup (kWidthXoHighHz, sr);
         wXoAp.setup (kWidthXoHighHz, sr);
@@ -182,6 +187,7 @@ public:
 
     void reset()
     {
+        resetPsr();
         if (second) second->reset();
         for (auto& d : listenDelay) d.reset();
         listenL = listenR = 0.0;
@@ -271,7 +277,7 @@ public:
 
     static constexpr double kLiveLookaheadMs = 0.5;
 
-    void resetLoudness() { loud.resetIntegrated(); meters.truePeakMaxDb = -150.0; }
+    void resetLoudness() { loud.resetIntegrated(); meters.truePeakMaxDb = -150.0; resetPsr(); }
     int getOversamplerLatency() const noexcept { return satLatency; }
 
     const ChainMeters& getMeters() const noexcept { return meters; }
@@ -1036,6 +1042,7 @@ private:
         loud.process (l, r);
         const double tp = std::max (outTp[0].process (l), outTp[1].process (r));
         meters.truePeakMaxDb = std::max (meters.truePeakMaxDb, gainToDb (tp));
+        updatePsr (tp, l, r);
         corrXY = corrXY * corrDecay + l * r;
         corrXX = corrXX * corrDecay + l * l;
         corrYY = corrYY * corrDecay + r * r;
@@ -1197,6 +1204,41 @@ private:
     double eDry = 0.0, eWet = 0.0, matchGain = 1.0, matchCoef = 0.9999, matchSmooth = 0.999;
     double autoMakeupDb = 0.0, autoMakeupCoef = 0.9999;
     double corrXY = 0.0, corrXX = 1e-12, corrYY = 1e-12, corrDecay = 0.9995;
+
+    // PSR / crest factor: 30 buckets of 100 ms (peak and energy) make the 3 s window.
+    static constexpr int kPsrBuckets = 30;
+    std::array<double, kPsrBuckets> psrPeak {}, psrEnergy {};
+    int psrBucketLen = 4800, psrPos = 0, psrFilled = 0, psrN = 0;
+    double psrCurPeak = 0.0, psrCurEnergy = 0.0;
+
+    void resetPsr() noexcept
+    {
+        psrPeak.fill (0.0); psrEnergy.fill (0.0);
+        psrPos = psrFilled = psrN = 0; psrCurPeak = psrCurEnergy = 0.0;
+        meters.psr = meters.psrMin = meters.crest = 0.0; meters.psrValid = false;
+    }
+
+    inline void updatePsr (double tp, double l, double r) noexcept
+    {
+        psrCurPeak = std::max (psrCurPeak, tp);
+        psrCurEnergy += 0.5 * (l * l + r * r);
+        if (++psrN < psrBucketLen) return;
+        psrPeak[(size_t) psrPos] = psrCurPeak; psrEnergy[(size_t) psrPos] = psrCurEnergy;
+        psrPos = (psrPos + 1) % kPsrBuckets;
+        psrFilled = std::min (psrFilled + 1, kPsrBuckets);
+        psrN = 0; psrCurPeak = psrCurEnergy = 0.0;
+        if (psrFilled < kPsrBuckets) return; // a full 3 s window, like the short-term loudness
+        double pk = 0.0, e = 0.0;
+        for (int i = 0; i < kPsrBuckets; ++i) { pk = std::max (pk, psrPeak[(size_t) i]); e += psrEnergy[(size_t) i]; }
+        const double st = loud.getShortTerm();
+        const double rms = std::sqrt (e / ((double) kPsrBuckets * psrBucketLen));
+        if (st < -60.0 || pk <= 0.0 || rms <= 0.0) return; // silence: keep the last values
+        const double pkDb = gainToDb (pk);
+        meters.psr = pkDb - st;
+        meters.crest = pkDb - gainToDb (rms);
+        meters.psrMin = meters.psrValid ? std::min (meters.psrMin, meters.psr) : meters.psr;
+        meters.psrValid = true;
+    }
     double cachedCeilDb = 1000.0, cachedCeil = 1.0;
     double previewGain = 1.0, previewTarget = 1.0, previewCoef = 0.999;
     ChainMeters meters;

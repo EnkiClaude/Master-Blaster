@@ -211,7 +211,7 @@ private:
     juce::TextButton matchButton { "Auto Match" }, resetButton { "Reset" }, reportButton { "Save report" };
     std::unique_ptr<juce::FileChooser> reportChooser;
     void saveReport();
-    struct Disp { float in = -150, out = -150, tp = -150, comp = 0, lim = 0, clip = 0, makeup = 0, match = 0, m = -150, s = -150, i = -150, lra = 0, corr = 1; } d;
+    struct Disp { float in = -150, out = -150, tp = -150, comp = 0, lim = 0, clip = 0, makeup = 0, match = 0, m = -150, s = -150, i = -150, lra = 0, corr = 1, psr = 0, psrMin = 0, stMax = -150; bool psrValid = false; } d;
     std::array<float, MasterBlasterProcessor::historySize> histS {}, histM {};
     juce::Rectangle<int> historyArea;
     // Vectorscope: an image with persistence; new dots are drawn over a slowly fading copy.

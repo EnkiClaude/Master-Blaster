@@ -1489,6 +1489,29 @@ static void testDynEqModes()
     check (std::abs (loudUp) < 0.05, "dyn EQ Boost below: loud in-band tone untouched (dB)", loudUp);
 }
 
+// PSR (peak to short-term loudness) and crest factor over 3 s.
+static void testPsrCrest()
+{
+    const double fs = 48000.0;
+    ChainParams p = allOff();
+    MasterChain c; c.setParams (p); c.prepare (fs);
+    std::vector<double> L, R;
+    check (! c.getMeters().psrValid, "PSR: nothing shown before 3 s of audio", 0);
+    const double a = dbToGain (-6.0);
+    runChain (c, [&] (int i, double& l, double& r) { l = r = a * std::sin (2 * kPi * 997.0 / fs * i); }, (int) fs * 4, L, R);
+    const auto& m = c.getMeters();
+    // A stereo 997 Hz sine: crest factor 3.01 dB, and its loudness equals its peak level (BS.1770 calibration).
+    check (m.psrValid && std::abs (m.crest - 3.0103) < 0.05, "crest factor of a sine = 3.01 dB", m.crest);
+    check (std::abs (m.psr) < 0.2, "PSR of a stereo 997 Hz sine ~ 0 dB", m.psr);
+    const double sinePsr = m.psr;
+    // Short loud hits on a quiet bed raise the PSR; the minimum remembers the sine's value.
+    runChain (c, [&] (int i, double& l, double& r) { l = r = (i % 24000 < 48 ? 0.9 : 0.02) * std::sin (2 * kPi * 997.0 / fs * i); }, (int) fs * 4, L, R);
+    check (c.getMeters().psr > 15.0 && std::abs (c.getMeters().psrMin - sinePsr) < 0.05,
+           "PSR rises for spiky material and the minimum is kept (dB)", c.getMeters().psr);
+    c.resetLoudness();
+    check (! c.getMeters().psrValid, "PSR: reset clears it", 0);
+}
+
 int main()
 {
     testHalfband();
@@ -1514,6 +1537,7 @@ int main()
     testPerBandWidth();
     testGlueStyles();
     testDynEqModes();
+    testPsrCrest();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

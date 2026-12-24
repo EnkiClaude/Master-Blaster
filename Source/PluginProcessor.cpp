@@ -129,6 +129,8 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
     meters.loudnessRange.store ((float) m.loudnessRange);
     meters.momentaryMax.store ((float) m.momentaryMax);
     meters.shortTermMax.store ((float) m.shortTermMax);
+    meters.psr.store ((float) m.psr); meters.psrMin.store ((float) m.psrMin); meters.crest.store ((float) m.crest);
+    meters.psrValid.store (m.psrValid);
     meters.measuredSeconds.store ((float) m.measuredSeconds);
     // Loudness history: one entry per new 100 ms block
     if (m.loudnessBlocks < lastLoudnessBlock) lastLoudnessBlock = m.loudnessBlocks; // meter was reset
@@ -485,7 +487,10 @@ juce::String MasterBlasterProcessor::loudnessReport() const
       << "Max momentary (0.4 s): " << f (meters.momentaryMax.load(), 1, "LUFS") << "\n"
       << "Loudness range (LRA):  " << (integrated > -69.0f ? juce::String (meters.loudnessRange.load(), 1) + " LU" : juce::String ("--")) << "\n"
       << "True peak (max):       " << (tp > -100.0f ? juce::String (tp, 1) + " dBTP" : juce::String ("--")) << "\n"
-      << "Peak to loudness (PLR):" << (integrated > -69.0f && tp > -100.0f ? juce::String (tp - integrated, 1) + " dB" : juce::String ("--")) << "\n\n"
+      << "Peak to loudness (PLR):" << (integrated > -69.0f && tp > -100.0f ? juce::String (tp - integrated, 1) + " dB" : juce::String ("--")) << "\n"
+      << "Lowest PSR (3 s):      " << (meters.psrValid.load() ? juce::String (meters.psrMin.load(), 1) + " dB" : juce::String ("--"))
+      << (meters.psrValid.load() && meters.psrMin.load() < 6.0f ? "  (very dense: the loudest part is heavily limited)" : "") << "\n"
+      << "Crest factor (3 s):    " << (meters.psrValid.load() ? juce::String (meters.crest.load(), 1) + " dB" : juce::String ("--")) << "\n\n"
       << "Ceiling:               " << juce::String (val ("limCeiling"), 1) << " dBTP"
       << (val ("liveMode") > 0.5f ? "  (Live mode was on: sample-peak limiting)" : "") << "\n"
       << (integrated > -14.0f && val ("limCeiling") > -1.95f

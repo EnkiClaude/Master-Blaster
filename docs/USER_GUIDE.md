@@ -177,9 +177,10 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 | **True Peak** | highest peak | at or below your Ceiling (it turns red if not) |
 | **LRA** | how much the loudness varies through the song | pop/EDM 3–8 LU; acoustic and classical more |
 | **PLR** | how much punch is left (peak minus loudness) | below about 8 dB is very squashed |
+| **PSR** | punch in the loudest moments: peaks against the last 3 s of loudness. "min" is the lowest since Reset (shown orange below 6 dB) | 8–10 dB keeps punch; below 6 dB the loudest part is squashed |
 | **Gain reduction** | how hard Glue, Clipper and Limiter are working | limiter mostly under 3–4 dB |
 | **Correlation** | stereo safety | positive is good; below 0 means mono problems |
-| **History** | the last 60 s of loudness against your target | the line should hover near the target |
+| **History** | the last 60 s of loudness against your target; the dashed orange line marks the loudest moment since Reset | the line should hover near the target |
 | **Vectorscope** | the shape of your stereo image | a tall, slightly fuzzy shape is healthy; a wide flat smear means phase problems |
 
 ### The Analyzer (bottom)

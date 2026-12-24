@@ -968,6 +968,7 @@ void MeterPanel::timerCallback()
     fall (d.lim, m.limGr.load(), 0.6f);
     fall (d.clip, m.clip.load(), 0.6f);
     d.lra = m.loudnessRange.load();
+    d.psr = m.psr.load(); d.psrMin = m.psrMin.load(); d.psrValid = m.psrValid.load(); d.stMax = m.shortTermMax.load();
     proc.readHistory (histS.data(), histM.data(), (int) histS.size());
     d.makeup = m.autoMakeup.load();
     d.match = m.matchGain.load();
@@ -1108,6 +1109,16 @@ void MeterPanel::paint (Graphics& g)
     };
     line ("Loudness range (LRA)", d.i > -69.0f ? String (d.lra, 1) + " LU" : String ("--"));
     line ("Peak to loudness (PLR)", d.i > -69.0f && d.tp > -100.0f ? String (d.tp - d.i, 1) + " dB" : String ("--"));
+    {
+        // PSR: how much the peaks stand above the short-term loudness. Below about 6 dB the
+        // loudest part is squashed; 8-10 dB keeps punch.
+        auto b = area.removeFromTop (20);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawText ("Peak to short-term (PSR)", b, Justification::centredLeft);
+        g.setColour (d.psrValid && d.psrMin < 6.0f ? colours::accent2 : colours::text);
+        g.drawText (d.psrValid ? String (d.psr, 1) + " dB (min " + String (d.psrMin, 1) + ")" : String ("--"), b, Justification::centredRight);
+    }
     if (d.i > -14.0f && proc.state.getRawParameterValue ("limCeiling")->load() > -1.95f)
     {
         auto b = area.removeFromTop (20);
@@ -1200,6 +1211,16 @@ void MeterPanel::paint (Graphics& g)
         };
         drawHist (histM, colours::dim.withAlpha (0.5f), 1.0f);
         drawHist (histS, colours::accent, 1.6f);
+        if (d.stMax > -69.0f && d.stMax >= lo && d.stMax <= hi)
+        {
+            // Loudest short-term moment since the last reset.
+            const float y = jmap (d.stMax, lo, hi, plotR.getBottom(), plotR.getY());
+            g.setColour (colours::accent2.withAlpha (0.8f));
+            const float dashes[] = { 4.0f, 3.0f };
+            g.drawDashedLine ({ plotR.getX(), y, plotR.getRight(), y }, dashes, 2, 1.0f);
+            g.setFont (FontOptions (10.0f));
+            g.drawText ("max " + String (d.stMax, 1), plotR.withHeight (12.0f).withY (y - 13.0f).reduced (4.0f, 0.0f), Justification::centredRight);
+        }
         historyArea = gArea;
     }
 
