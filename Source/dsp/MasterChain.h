@@ -97,6 +97,8 @@ struct ChainParams
     bool clipOn = false;
     double clipLevelDb = 0.0;  // clip threshold relative to the limiter ceiling
     double clipSoftness = 0.5; // 0 = hard clip, 1 = widest knee
+    int clipCurve = 0;         // knee shape: 0 smooth (tanh), 1 firm (cubic), 2 warm (arctan)
+    double clipAsym = 0.0;     // 0..1: the negative half clips earlier (up to 6 dB), adding even harmonics
 
     bool limOn = true;
     double limGainDb = 0.0, limCeilingDb = -1.0, limReleaseMs = 80.0, lookaheadMs = 2.0;
@@ -108,6 +110,52 @@ struct ChainParams
     int compare = 0; // 0 processed, 1 level-matched bypass, 2 delta (processed minus level-matched dry)
     int monitor = 0; // 0 stereo, 1 mono (L+R)/2, 2 side only (L-R)/2 on both speakers
     double previewGainDb = 0.0; // streaming preview: monitoring-only output gain (0 = off, bit-exact)
+};
+
+// One half of the clipper's curve (input a >= 0): linear up to k0, then a knee
+// that approaches the threshold t. G is its exact antiderivative, for ADAA.
+struct ClipSide
+{
+    double t, k0, span;
+    int curve;
+    bool hard;
+
+    static ClipSide make (double t, double soft, int curve) noexcept
+    {
+        ClipSide c;
+        c.t = t; c.k0 = t * (1.0 - 0.5 * soft);
+        c.span = std::max (t - c.k0, 1.0e-9);
+        c.hard = t - c.k0 < 1.0e-6;
+        c.curve = curve;
+        return c;
+    }
+    // Knee shapes on u = (a - k0) / span, each with slope 1 at u = 0 and approaching 1:
+    //   smooth: tanh(u);  firm: u - 4/27 u^3 up to u = 1.5, then exactly 1;  warm: 2/pi atan(pi/2 u).
+    inline double f (double a) const noexcept
+    {
+        if (a <= k0) return a;
+        if (hard) return t;
+        const double u = (a - k0) / span;
+        if (curve == 1) return u >= 1.5 ? t : k0 + span * (u - (4.0 / 27.0) * u * u * u);
+        if (curve == 2) return k0 + span * (2.0 / kPi) * std::atan (0.5 * kPi * u);
+        return k0 + span * std::tanh ((a - k0) / span);
+    }
+    inline double G (double a) const noexcept
+    {
+        if (a <= k0) return 0.5 * a * a;
+        const double base = 0.5 * k0 * k0;
+        if (hard) return base + t * (a - k0);
+        const double u = (a - k0) / span;
+        double h;
+        if (curve == 1) h = u >= 1.5 ? 0.9375 + (u - 1.5) : 0.5 * u * u - u * u * u * u / 27.0;
+        else if (curve == 2)
+        {
+            constexpr double c = 0.5 * kPi;
+            h = (2.0 / kPi) * (u * std::atan (c * u) - std::log1p (c * c * u * u) / (2.0 * c));
+        }
+        else h = u + std::log1p (std::exp (-2.0 * u)) - 0.69314718055994531; // log cosh(u), overflow-safe
+        return base + k0 * (a - k0) + span * span * h;
+    }
 };
 
 struct ChainMeters
@@ -164,6 +212,7 @@ public:
         applyOsLatency();
         for (auto& d : dc) d.setup (2.0, sr);
         for (auto& d : dcFilter) d.setup (3.0, sr);
+        for (auto& d : clipDc) d.setup (5.0, sr);
         const int maxLatency = 4 * satLatency + TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr) + 4;
         for (auto& d : dryDelay) { d.prepare (maxLatency); d.setDelay (getLatencySamples()); }
         setupKWeighting (sr);
@@ -215,6 +264,7 @@ public:
         for (auto& d : dryDelay) d.reset();
         for (auto& d : dcFilter) d.reset();
         adaaPrev = {}; adaaPrevF = {};
+        for (auto& d : clipDc) d.reset();
         for (auto& k : kw) k.reset();
         limiter.reset();
         dither.reset();
@@ -379,7 +429,7 @@ private:
     {
         kInGain, kLsHz, kLsDb, kLmHz, kLmDb, kLmQ, kHmHz, kHmDb, kHmQ, kHsHz, kHsDb, kLcHz,
         kWidth, kMonoHz, kXlo, kXhi, kBg0, kBg1, kBg2, kMakeup, kCompMix, kSatDrive, kSatWarm, kSatMix,
-        kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kWetClip,
+        kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kClipAsym, kWetClip,
         kWetEq, kWetLowCut, kWetStereo, kWetMono, kWetMb, kWetDyn, kWetComp, kWetSat, kWetAutoMakeup,
         kEqSt, kEqMid, kEqSide, kMbSt, kMbMid, kMbSide, kCmpOff, kCmpByp, kCmpDelta, kMonSt, kMonMono, kMonSide,
         kWetMatch, kListen, kWetDc, kWBand0, kWBand1, kWBand2, kWetBandW,
@@ -401,7 +451,7 @@ private:
             dbToGain (p.bandGainDb[0]), dbToGain (p.bandGainDb[1]), dbToGain (p.bandGainDb[2]),
             dbToGain (p.compMakeupDb), p.compMix, dbToGain (p.satDriveDb), p.satWarmth, p.satMix,
             dbToGain (p.limGainDb), std::log (p.dynHz[0]), std::log (p.dynHz[1]), p.dynQ[0], p.dynQ[1],
-            dbToGain (p.limCeilingDb + p.clipLevelDb), p.clipSoftness, on (modClip, p.clipOn),
+            dbToGain (p.limCeilingDb + p.clipLevelDb), p.clipSoftness, p.clipAsym, on (modClip, p.clipOn),
             on (modEq, p.eqOn), on (modEq, p.eqOn && p.lowCutOn), on (modStereo, p.stereoOn),
             on (modStereo, p.stereoOn && p.monoBassOn), on (modMulti, p.mbOn), on (modDynEq, p.dynOn), on (modGlue, p.compOn),
             on (modSat, p.satOn), on (modGlue, p.compOn && p.compAutoMakeup),
@@ -533,7 +583,7 @@ private:
         }
         upd (act.glue, live (kWetComp), [this] { glue.reset(); for (auto& f : scHpf) f.reset(); autoMakeupDb = 0.0; });
         upd (act.sat, live (kWetSat), [this] { for (auto& o : os) o.reset(); for (auto& d : dc) d.reset(); });
-        upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); adaaPrev = {}; adaaPrevF = {}; });
+        upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); adaaPrev = {}; adaaPrevF = {}; for (auto& d : clipDc) d.reset(); });
     }
 
     struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, bandW = false, safe = false, mbLR = false, mbM = false, mbS = false,
@@ -899,27 +949,15 @@ private:
                 // then applying drive equals clipping x*drive at t, so the standard order
                 // sounds exactly as it did when the clipper came after the drive.
                 const double t = v (kClipLevel) / v (kLimGain);
-                const double k0 = t * (1.0 - 0.5 * v (kClipSoft));
-                const double span = std::max (t - k0, 1.0e-9);
+                const double soft = v (kClipSoft);
+                const ClipSide pos = ClipSide::make (t, soft, params.clipCurve);
+                const double asym = v (kClipAsym);
+                const ClipSide neg = asym > 0.0 ? ClipSide::make (t * (1.0 - 0.5 * asym), soft, params.clipCurve) : pos;
+                const double k0 = std::min (pos.k0, neg.k0);
                 double red = 1.0;
-                const bool hard = t - k0 < 1.0e-6;
-                // The clipping curve f and its antiderivative F (even, so F(x) = G(|x|)).
-                auto curve = [t, k0, span, hard] (double x)
-                {
-                    const double a = std::abs (x);
-                    if (a <= k0) return x;
-                    const double y = hard ? t : k0 + span * std::tanh ((a - k0) / span);
-                    return x < 0.0 ? -y : y;
-                };
-                auto antideriv = [k0, span, hard, t] (double x)
-                {
-                    const double a = std::abs (x);
-                    if (a <= k0) return 0.5 * a * a;
-                    const double base = 0.5 * k0 * k0;
-                    if (hard) return base + t * (a - k0);
-                    const double u = (a - k0) / span; // log cosh(u), overflow-safe
-                    return base + k0 * (a - k0) + span * span * (u + std::log1p (std::exp (-2.0 * u)) - 0.69314718055994531);
-                };
+                // The clipping curve f and its antiderivative F(x) = integral of f from 0 to x.
+                auto curve = [&pos, &neg] (double x) { return x < 0.0 ? -neg.f (-x) : pos.f (x); };
+                auto antideriv = [&pos, &neg] (double x) { return x < 0.0 ? neg.G (-x) : pos.G (x); };
                 auto clipperFor = [&] (double& prev, double& prevF)
                 {
                     return [&] (double x)
@@ -940,8 +978,20 @@ private:
                 };
                 auto clipL = clipperFor (adaaPrev[0], adaaPrevF[0]);
                 auto clipR = clipperFor (adaaPrev[1], adaaPrevF[1]);
-                const double cl = currentLive ? curve (l) : clipOs[0].process (l, clipL);
-                const double cr = currentLive ? curve (r) : clipOs[1].process (r, clipR);
+                double cl = currentLive ? curve (l) : clipOs[0].process (l, clipL);
+                double cr = currentLive ? curve (r) : clipOs[1].process (r, clipR);
+                {
+                    // An asymmetric clip leaves a DC offset (the DC filter is before the drive,
+                    // so it cannot catch it). High-pass what the clipper removed, at 5 Hz, and
+                    // fade this in with the asymmetry so the symmetric clipper is unchanged.
+                    const double dl = cl - l, dr = cr - r;
+                    const double hl = clipDc[0].process (dl), hr = clipDc[1].process (dr);
+                    if (asym > 0.0)
+                    {
+                        const double fade = std::min (1.0, asym * 20.0);
+                        cl -= fade * (dl - hl); cr -= fade * (dr - hr);
+                    }
+                }
                 if (currentLive) { red = std::max ({ red, std::abs (l) / std::max (std::abs (cl), 1e-12), std::abs (r) / std::max (std::abs (cr), 1e-12) }); }
                 clipRedMax = std::max (clipRedMax, red);
                 const double wet = v (kWetClip);
@@ -1192,6 +1242,7 @@ private:
     std::array<DelayLine, 2> listenDelay;
     std::array<double, 2> adaaPrev {}, adaaPrevF {};  // previous oversampled clipper input and F(input) (ADAA state)
     std::array<DcBlocker, 2> dcFilter;   // optional DC removal before the drive
+    std::array<DcBlocker, 2> clipDc;     // removes the offset an asymmetric clip creates
     double listenL = 0.0, listenR = 0.0;
     int satLatency = 0;
     TruePeakLimiter limiter;

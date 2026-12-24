@@ -1512,6 +1512,75 @@ static void testPsrCrest()
     check (! c.getMeters().psrValid, "PSR: reset clears it", 0);
 }
 
+// Clipper curves (Smooth / Firm / Warm) and asymmetry.
+static void testClipCurves()
+{
+    // Smooth with no asymmetry is the v1.8 clipper: the same output as before (checked by
+    // the aliasing and drive tests above). Every curve stays anti-aliased.
+    const char* names[] = { "Smooth", "Firm", "Warm" };
+    for (int cv = 0; cv < 3; ++cv)
+    {
+        auto p = allOff(); p.clipOn = true; p.clipSoftness = 0.6; p.clipCurve = cv; p.limCeilingDb = -6.0;
+        const double al = worstAliasDbc (p, 44100.0, 10000.0, 0.0);
+        check (al < -80.0, std::string ("clip curve ") + names[cv] + ", 6 dB over, 10 kHz: aliasing below -80 dBc", al);
+        p.clipAsym = 1.0;
+        const double aa = worstAliasDbc (p, 44100.0, 10000.0, 0.0);
+        check (aa < -80.0, std::string ("clip curve ") + names[cv] + " + full asymmetry: aliasing below -80 dBc", aa);
+    }
+    // Static curves: Firm never passes the threshold, all curves are continuous and monotonic,
+    // and the ADAA antiderivative matches a numerical integral of the curve.
+    for (int cv = 0; cv < 3; ++cv)
+    {
+        const auto side = ClipSide::make (0.5, 0.8, cv);
+        double prev = 0.0, maxY = 0.0, worstG = 0.0, integ = 0.0;
+        bool mono = true;
+        const double dx = 1.0e-4;
+        for (double x = dx; x < 4.0; x += dx)
+        {
+            const double y = side.f (x);
+            integ += 0.5 * (side.f (x - dx) + y) * dx;
+            mono = mono && y >= prev - 1e-12;
+            maxY = std::max (maxY, y); prev = y;
+            worstG = std::max (worstG, std::abs (side.G (x) - integ));
+        }
+        check (mono && maxY <= 0.5 + 1e-12, std::string ("clip curve ") + names[cv] + ": monotonic, never above the threshold", maxY);
+        check (worstG < 1e-6, std::string ("clip curve ") + names[cv] + ": antiderivative matches the curve", worstG);
+    }
+    // Asymmetry clips the negative half earlier, which adds even harmonics.
+    {
+        auto p = allOff(); p.clipOn = true; p.clipSoftness = 0.3; p.limCeilingDb = -6.0; p.dcFilter = false;
+        auto h2 = [&] (double asym)
+        {
+            p.clipAsym = asym;
+            MasterChain c; c.setParams (p); c.prepare (48000.0);
+            std::vector<double> L, R;
+            const double f = 1000.0, fs = 48000.0;
+            runChain (c, [&] (int i, double& l, double& r) { l = r = 0.9 * std::sin (2 * kPi * f / fs * i); }, 48000, L, R);
+            double re1 = 0, im1 = 0, re2 = 0, im2 = 0, mn = 0, mx = 0;
+            for (int i = 24000; i < 48000; ++i)
+            {
+                const double ph = 2 * kPi * f / fs * i;
+                re1 += L[(size_t) i] * std::cos (ph); im1 += L[(size_t) i] * std::sin (ph);
+                re2 += L[(size_t) i] * std::cos (2 * ph); im2 += L[(size_t) i] * std::sin (2 * ph);
+                mn = std::min (mn, L[(size_t) i]); mx = std::max (mx, L[(size_t) i]);
+            }
+            return std::make_pair (gainToDb (std::hypot (re2, im2) / std::hypot (re1, im1), -300.0), mx + mn);
+        };
+        const auto sym = h2 (0.0), asy = h2 (1.0);
+        check (sym.first < -100.0, "symmetric clipper: no 2nd harmonic (dBc)", sym.first);
+        check (asy.first > -40.0 && asy.second > 0.05, "asymmetric clipper: 2nd harmonic and a lower negative peak (dBc)", asy.first);
+        // No DC offset reaches the output.
+        p.clipAsym = 1.0;
+        MasterChain c; c.setParams (p); c.prepare (48000.0);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.9 * std::sin (2 * kPi * 1000.0 / 48000.0 * i); }, 96000, L, R);
+        double dc = 0.0;
+        for (int i = 48000; i < 96000; ++i) dc += L[(size_t) i];
+        dc /= 48000.0;
+        check (std::abs (dc) < 1e-4, "asymmetric clipper: no DC offset at the output", dc);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -1538,6 +1607,7 @@ int main()
     testGlueStyles();
     testDynEqModes();
     testPsrCrest();
+    testClipCurves();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

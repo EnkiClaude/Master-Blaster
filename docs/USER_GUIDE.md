@@ -131,6 +131,11 @@ Start subtle (Drive 2–4 dB, Mix 30–60%). It stays clean even when pushed har
 Shaves off the very tips of peaks before the limiter, so the limiter has less work to do. The result is usually louder and punchier than using the limiter alone.
 * **Level:** where clipping starts, relative to the Ceiling. 0 dB is a good default.
 * **Softness:** higher is smoother; lower is edgier.
+* **Curve:** the shape of the clipping.
+  * **Smooth** (default): the classic soft clip.
+  * **Firm:** stays clean longer, then stops exactly at the threshold. More transparent at low amounts, edgier when pushed.
+  * **Warm:** starts rounding off earlier and more gently. A richer, more analogue sound.
+* **Asymmetry:** clips the bottom half of the wave earlier than the top (up to 6 dB). This adds even harmonics, a warm tube-like colour. 0 % is off. The offset this would create is removed automatically.
 
 ### Limiter: final loudness and safety
 * **Drive:** **this is your loudness knob.** More drive is louder, but too much squashes the life out of the song. Auto Match sets it for you.

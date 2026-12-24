@@ -1320,6 +1320,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
 
     clip.addKnob ("clipLevel", "Level");
     clip.addKnob ("clipSoft", "Softness");
+    clip.addKnob ("clipAsym", "Asymmetry");
+    clip.addChoice ("clipCurve", "Curve");
 
     mb.addKnob ("xoverLow", "X-Low");
     mb.addKnob ("band0Thresh", "Low Thr");

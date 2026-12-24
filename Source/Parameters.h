@@ -11,6 +11,7 @@ inline const juce::StringArray lookaheadChoices { "0.5 ms", "1 ms", "2 ms", "3 m
 inline constexpr double lookaheadMs[] { 0.5, 1.0, 2.0, 3.0, 5.0 };
 inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped" };
 inline const juce::StringArray msChoices { "Stereo", "Mid", "Side" };
+inline const juce::StringArray clipCurveChoices { "Smooth", "Firm", "Warm" };
 inline const juce::StringArray limStyleChoices { "Classic", "Clean", "Punchy", "Loud" };
 
 // Values that sessions and presets saved before a parameter existed must get, so
@@ -191,6 +192,8 @@ inline APVTS::ParameterLayout createLayout()
     bo ("clipOn", "Clipper On", false);
     fl ("clipLevel", "Clip Level", { -6.0f, 3.0f, 0.01f }, 0.0f, "dB");
     fl ("clipSoft", "Clip Softness", { 0.0f, 100.0f, 0.1f }, 50.0f, "%");
+    ch ("clipCurve", "Clip Curve", clipCurveChoices, 0);
+    fl ("clipAsym", "Clip Asymmetry", { 0.0f, 100.0f, 0.1f }, 0.0f, "%");
 
     bo ("limOn", "Limiter On", true);
     fl ("limGain", "Limiter Drive", { 0.0f, 24.0f, 0.01f }, 0.0f, "dB");
@@ -260,7 +263,7 @@ public:
         compAttack = r ("compAttack"); compRelease = r ("compRelease"); compKnee = r ("compKnee");
         compMakeup = r ("compMakeup"); compMix = r ("compMix"); compScHpf = r ("compScHpf");
         satOn = r ("satOn"); satDrive = r ("satDrive"); satWarmth = r ("satWarmth"); satMix = r ("satMix");
-        clipOn = r ("clipOn"); clipLevel = r ("clipLevel"); clipSoft = r ("clipSoft");
+        clipOn = r ("clipOn"); clipLevel = r ("clipLevel"); clipSoft = r ("clipSoft"); clipCurve = r ("clipCurve"); clipAsym = r ("clipAsym");
         limOn = r ("limOn"); limGain = r ("limGain"); limCeiling = r ("limCeiling"); limRelease = r ("limRelease");
         lookahead = r ("lookahead"); autoRelease = r ("autoRelease"); truePeak = r ("truePeak"); dither = r ("dither");
         liveMode = r ("liveMode"); dcFilter = r ("dcFilter");
@@ -306,6 +309,7 @@ public:
         p.compMakeupDb = g (compMakeup); p.compMix = g (compMix) * 0.01; p.compScHpfHz = g (compScHpf);
         p.satOn = b (satOn); p.satDriveDb = g (satDrive); p.satWarmth = g (satWarmth) * 0.01; p.satMix = g (satMix) * 0.01;
         p.clipOn = b (clipOn); p.clipLevelDb = g (clipLevel); p.clipSoftness = g (clipSoft) * 0.01;
+        p.clipCurve = juce::jlimit (0, 2, (int) std::lround (g (clipCurve))); p.clipAsym = g (clipAsym) * 0.01;
         p.limOn = b (limOn); p.limGainDb = g (limGain); p.limCeilingDb = g (limCeiling); p.limReleaseMs = g (limRelease);
         p.lookaheadMs = lookaheadMs[juce::jlimit (0, 4, (int) std::lround (g (lookahead)))];
         p.autoRelease = b (autoRelease); p.truePeak = b (truePeak);
@@ -323,7 +327,7 @@ private:
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
-    P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients;
+    P clipOn, clipLevel, clipSoft, clipCurve, clipAsym, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients;
     P lowWidth, midWidth, highWidth, safeWidth;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
@@ -373,6 +377,8 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "clipOn", "Soft clipper before the limiter (4x oversampled). Shaves the sharpest peaks so the limiter works less: louder for the same amount of audible limiting." },
         { "clipLevel", "Clip threshold relative to the limiter ceiling. 0 dB clips right at the ceiling; lower values clip harder." },
         { "clipSoft", "Knee width. 0 % is a hard clip (brightest), 100 % is the gentlest curve." },
+        { "clipCurve", "Shape of the knee. Smooth: the classic soft clip. Firm: stays clean longer and reaches the threshold exactly; more transparent, a bit edgier when pushed. Warm: starts rounding off earlier and more gently; richer, more analogue." },
+        { "clipAsym", "Clips the negative half earlier than the positive half (up to 6 dB). Adds even harmonics, a warmer tube-like colour. The DC filter removes the offset this creates. 0 % = symmetric." },
         { "limOn", "Limiter on/off." }, { "limGain", "Drives the mix into the limiter. This is your loudness control." },
         { "limCeiling", "Maximum true-peak output level. -1 dBTP for masters around -14 LUFS; -2 dBTP if the master is louder than -14 LUFS, because lossy streaming encoders push loud masters' peaks up by about 1 dB." },
         { "dcFilter", "Removes DC offset (a constant shift of the waveform that wastes limiter headroom) just before the limiter. 3 Hz, leave on." },
