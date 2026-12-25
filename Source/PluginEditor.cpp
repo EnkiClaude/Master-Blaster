@@ -1390,8 +1390,12 @@ static bool knobAudition (Component& knob, const String& paramId, double value, 
         float q = 0.7071f;
         if (b.q != nullptr)
             if (auto* v = proc.state.getRawParameterValue (String (b.q) + (second ? "_2" : ""))) q = v->load();
+        int kind = b.kind;
+        if (base.startsWith ("dyn")) // a Dynamic EQ band auditions with its shape: shelves hear below / above
+            if (auto* v = proc.state.getRawParameterValue (base.dropLastCharacters (2) + "Shape" + (second ? "_2" : "")))
+                kind = juce::jlimit (0, 2, (int) v->load());
         proc.auditionQ.store (q);
-        proc.auditionKind.store (b.kind);
+        proc.auditionKind.store (kind);
         proc.auditionHz.store ((float) value);
         return true;
     }
@@ -1406,7 +1410,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
       stereo (p.state, "Stereo", "stereoOn", 3),
       sat (p.state, "Saturate", "satOn", 2),
       mb (p.state, "Multiband", "mbOn", 7),
-      dyn (p.state, "Dynamic EQ", "dynOn", 7),
+      dyn (p.state, "Dynamic EQ", "dynOn", 9),
       glue (p.state, "Glue Comp", "compOn", 6),
       clip (p.state, "Clipper", "clipOn", 2),
       lim (p.state, "Limiter", "limOn", 6),
@@ -1476,6 +1480,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     dyn.addKnob ("dyn0Range", "1 Range");
     dyn.addChoice ("dyn0Mode", "1 Mode");
     dyn.addChoice ("dyn0Dir", "1 Action");
+    dyn.addChoice ("dyn0Shape", "1 Shape");
+    dyn.addKnob ("dyn0Detect", "1 Detect");
     dyn.addKnob ("dynAttack", "Attack");
     dyn.addKnob ("dyn1Hz", "2 Freq");
     dyn.addKnob ("dyn1Q", "2 Q");
@@ -1483,6 +1489,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     dyn.addKnob ("dyn1Range", "2 Range");
     dyn.addChoice ("dyn1Mode", "2 Mode");
     dyn.addChoice ("dyn1Dir", "2 Action");
+    dyn.addChoice ("dyn1Shape", "2 Shape");
+    dyn.addKnob ("dyn1Detect", "2 Detect");
     dyn.addKnob ("dynRelease", "Release");
     dyn.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                 { "1", [&m] { return m.dynGr[0].load(); } },
@@ -1580,8 +1588,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     addMouseListener (this, true); // every click starts a new undo step
 
     // Rows: [EQ | Limiter] [Multiband | Glue] [Dynamic EQ | Stereo | Saturate] [Analyzer], meters on the right.
-    leftW = std::max ({ eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth(),
-                       dyn.preferredWidth() + stereo.preferredWidth() + sat.preferredWidth() + clip.preferredWidth() + 3 * gap });
+    leftW = std::max ({ eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth() + gap + sat.preferredWidth(),
+                       dyn.preferredWidth() + stereo.preferredWidth() + clip.preferredWidth() + 2 * gap });
     rowH = std::max ({ eq.preferredHeight(), lim.preferredHeight(), mb.preferredHeight(), glue.preferredHeight(), dyn.preferredHeight() });
     baseW = gap + leftW + gap + metersW + gap;
     baseH = headerH + chainH + gap + 3 * (rowH + gap) + analyzerH + gap;
@@ -1769,8 +1777,8 @@ void MasterBlasterEditor::resized()
     chainStrip.setBounds (gap, headerH, baseW - 2 * gap, chainH);
     int y = headerH + chainH + gap;
     placeRow ({ &eq, &lim }, y);            y += rowH + gap;
-    placeRow ({ &mb, &glue }, y);           y += rowH + gap;
-    placeRow ({ &dyn, &stereo, &sat, &clip }, y);  y += rowH + gap;
+    placeRow ({ &mb, &glue, &sat }, y);     y += rowH + gap;
+    placeRow ({ &dyn, &stereo, &clip }, y); y += rowH + gap;
     analyzer.setBounds (gap, y, leftW, analyzerH);
     meters.setBounds (gap + leftW + gap, headerH + chainH + gap, metersW, baseH - headerH - chainH - 2 * gap);
 }

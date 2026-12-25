@@ -31,6 +31,7 @@ inline const std::map<juce::String, float>& legacyValues()
 }
 inline const juce::StringArray glueStyleChoices { "Classic", "Smooth", "Punch" };
 inline const juce::StringArray dynDirChoices { "Cut", "Boost" };
+inline const juce::StringArray dynShapeChoices { "Bell", "Low shelf", "High shelf" };
 
 inline juce::NormalisableRange<float> freqRange (float lo, float hi)
 {
@@ -176,6 +177,8 @@ inline APVTS::ParameterLayout createLayout()
         fl ("dyn" + String (b) + "Range", n + "Range", { -18.0f, 0.0f, 0.01f }, -4.0f, "dB");
         ch ("dyn" + String (b) + "Mode", n + "Mode", msChoices, 0);
         ch ("dyn" + String (b) + "Dir", n + "Direction", dynDirChoices, 0);
+        ch ("dyn" + String (b) + "Shape", n + "Shape", dynShapeChoices, 0);
+        fl ("dyn" + String (b) + "Detect", n + "Detect", { -3.0f, 3.0f, 0.01f }, 0.0f, "oct");
     }
     fl ("dynAttack", "Dyn Attack", skewed (0.1f, 100.0f, 5.0f), 5.0f, "ms");
     fl ("dynRelease", "Dyn Release", skewed (10.0f, 1000.0f, 120.0f), 120.0f, "ms");
@@ -255,6 +258,8 @@ public:
             dynRange[(size_t) b] = r ("dyn" + juce::String (b) + "Range");
             dynMode[(size_t) b] = r ("dyn" + juce::String (b) + "Mode");
             dynDir[(size_t) b] = r ("dyn" + juce::String (b) + "Dir");
+            dynShape[(size_t) b] = r ("dyn" + juce::String (b) + "Shape");
+            dynDetect[(size_t) b] = r ("dyn" + juce::String (b) + "Detect");
         }
         matchOn = r ("matchOn"); matchAmount = r ("matchAmount");
         for (int i = 0; i < mb::MatchEq::kBands; ++i) matchGain[(size_t) i] = r ("match" + juce::String (i));
@@ -299,6 +304,8 @@ public:
             p.dynThreshDb[i] = g (dynThresh[i]); p.dynRangeDb[i] = g (dynRange[i]);
             p.dynMode[i] = juce::jlimit (0, 2, (int) std::lround (g (dynMode[i])));
             p.dynBelow[i] = std::lround (g (dynDir[i])) == 1;
+            p.dynShape[i] = juce::jlimit (0, 2, (int) std::lround (g (dynShape[i])));
+            p.dynDetectOct[i] = std::abs (g (dynDetect[i])) < 0.005 ? 0.0 : (double) g (dynDetect[i]); // snap to "the band itself"
         }
         p.matchOn = b (matchOn); p.matchAmount = g (matchAmount) * 0.01;
         for (size_t i = 0; i < (size_t) mb::MatchEq::kBands; ++i) p.matchGainsDb[i] = g (matchGain[i]);
@@ -341,7 +348,7 @@ private:
     P lowWidth, midWidth, highWidth, safeWidth;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
-    std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {}, dynMode {}, dynDir {};
+    std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {}, dynMode {}, dynDir {}, dynShape {}, dynDetect {};
     P compStyle;
 };
 // Tooltip text for every control.
@@ -420,6 +427,8 @@ inline juce::String tooltipFor (const juce::String& idIn)
         if (id.endsWith ("Thresh")) return "The band starts cutting when its level passes this threshold.";
         if (id.endsWith ("Range")) return "The most this band may cut (or boost, with Boost below).";
         if (id.endsWith ("Mode")) return "Work on both channels (Stereo), only the centre (Mid) or only the sides (Side). Side is handy for harshness or mud that lives only in the stereo edges.";
+        if (id.endsWith ("Shape")) return "Bell: works on a band around Freq (width from Q). Low shelf: works on everything below Freq; High shelf: everything above it. The shelves are gentle (6 dB/oct) and ignore Q.";
+        if (id.endsWith ("Detect")) return "Where the band listens, in octaves from its Freq. 0 = the band itself (normal). Example: a 200 Hz band with Detect -1.7 oct listens at about 60 Hz, so it thins the low mids only while the kick hits.";
         if (id.endsWith ("Dir")) return "Cut: turn the band down while it is louder than the threshold. Boost: lift the band (by up to the Range amount) while it is quieter than the threshold.";
     }
     return {};

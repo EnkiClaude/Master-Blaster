@@ -111,6 +111,8 @@ Two bands that cut a frequency only while it's too loud. Good for harsh cymbals 
 * **Range:** the most it can cut (or, with Boost, lift).
 * **Mode:** *Stereo* works on the whole signal. *Mid* works only on the centre (vocals, kick, bass). *Side* works only on the edges. Example: harsh cymbals that only bite in the sides: set the band to *Side* at about 4–6 kHz, and the vocal stays untouched.
 * **Action:** *Cut* (default) turns the band down while it's louder than **Thr**. *Boost* lifts the band while it's *quieter* than **Thr**, by up to the Range amount, for example a little air (10–12 kHz) on soft passages. The band's meter shows a lift as **+** with a teal bar.
+* **Shape:** *Bell* (default) works on a band around Freq. *Low shelf* works on everything below Freq, *High shelf* on everything above it. For example, a dynamic low shelf at 120 Hz tames a bass line that gets boomy only on some notes. The shelves are gentle (6 dB per octave) and ignore Q.
+* **Detect:** where the band *listens*, in octaves away from its Freq. Leave it at **0** (normal: the band reacts to its own frequencies). Change it to make one sound control another. For example, a band at 200 Hz with Detect −1.7 oct listens at about 60 Hz, so it thins the low mids only while the kick hits.
 
 ### Glue Comp: make the mix feel like one piece
 A gentle compressor for the whole mix.
