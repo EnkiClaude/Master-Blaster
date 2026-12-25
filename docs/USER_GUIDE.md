@@ -72,6 +72,7 @@ Every section has an **ON** button in its top-right corner. Turning a section of
 ### Input / EQ: the tone of the whole song
 * **Input:** level going in. Leave at 0 unless your mix is very quiet or very loud.
 * **Low Cut:** removes deep rumble you can't hear but that wastes loudness. 20–30 Hz is safe for music.
+* **LC Slope:** how steeply the Low Cut works. **24 dB** (default) removes rumble most thoroughly. **12 dB** is gentler and delays the deep bass less (about 5 ms less at 40 Hz), which can make the kick and bass feel tighter.
 * **Low / Low Mid / High Mid / Air:** broad tone controls. Small moves (±1–2 dB) are usually all a master needs.
   * Muddy? Try **Low Mid −1 dB around 250–400 Hz**.
   * Dull? Try **Air +1 dB**.
@@ -151,7 +152,7 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 * **Lookahead:** 2 ms is a good default. Longer is smoother on drums but adds a little delay.
 * **True Peak:** keep on. It catches peaks that occur *between* samples, which would otherwise distort after MP3/AAC conversion.
 * **Live:** lowest-latency mode (about 0.5 ms) for recording or performing through Master Blaster. It uses a simpler sample-peak limiter and switches off oversampling, so **turn it off before you export** your final master.
-* **Dither:** only turn on when exporting a **16-bit** file (for example a CD master), and only if your DAW isn't already adding dither. It goes completely silent during digital silence (for example the gap between songs), so there's no hiss there.
+* **Dither:** only turn on when exporting a **16-bit** file (for example a CD master), and only if your DAW isn't already adding dither. It goes completely silent during digital silence (for example the gap between songs), so there's no hiss there. Choose **16-bit psychoacoustic** for the quietest-sounding result: it moves the dither noise away from the frequencies the ear hears best (2–6 kHz) into the very top octave. It works at 44.1 and 48 kHz; at other sample rates it behaves like 16-bit shaped.
 
 ---
 

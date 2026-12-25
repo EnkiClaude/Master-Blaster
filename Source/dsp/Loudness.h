@@ -193,15 +193,31 @@ private:
 class Dither
 {
 public:
-    enum Mode { off = 0, tpdf24, tpdf16, shaped16 };
+    enum Mode { off = 0, tpdf24, tpdf16, shaped16, psycho16 };
 
-    void setMode (int m) noexcept
+    void setMode (int m, double sampleRate = 44100.0) noexcept
     {
+        // Psychoacoustic shaping is designed for 44.1/48 kHz; at other rates the
+        // ear-weighted curve would land in the wrong place, so use the first-order shape.
+        if (m == psycho16 && (sampleRate < 43000.0 || sampleRate > 50000.0)) m = shaped16;
+        if (m != mode) { reset(); }
         mode = m;
         const int bits = (m == tpdf24) ? 24 : 16;
         lsb = 1.0 / (double) (1 << (bits - 1));
     }
-    void reset() { err[0] = err[1] = 0.0; silentRun[0] = silentRun[1] = 0; }
+    void reset()
+    {
+        err[0] = err[1] = 0.0; silentRun[0] = silentRun[1] = 0;
+        for (auto& h : hist) for (auto& e : h) e = 0.0;
+        pos[0] = pos[1] = 0;
+    }
+
+    // 9-tap F-weighted error filter (Wannamaker, "Psychoacoustically optimal noise
+    // shaping", JAES 1992; the coefficients SoX uses for 44.1 kHz): pushes the
+    // requantisation noise out of 2-6 kHz, where hearing is most sensitive, into
+    // the top octave.
+    static constexpr int kTaps = 9;
+    static constexpr double kFw[kTaps] = { 2.412, -3.370, 3.937, -4.174, 3.353, -2.205, 1.281, -0.569, 0.0847 };
 
     inline double process (double x, int ch) noexcept
     {
@@ -210,13 +226,32 @@ public:
         // Tiny leftovers from filter tails are flushed to exact zero.
         if (std::abs (x) < 1.0e-9) { if (silentRun[ch] < kBlankAfter) ++silentRun[ch]; }
         else silentRun[ch] = 0;
-        if (silentRun[ch] >= kBlankAfter) { err[ch] = 0.0; return 0.0; }
+        if (silentRun[ch] >= kBlankAfter)
+        {
+            err[ch] = 0.0;
+            if (mode == psycho16) for (auto& e : hist[ch]) e = 0.0;
+            return 0.0;
+        }
         if (mode == off) return std::abs (x) < 1.0e-20 ? 0.0 : x;
         const double tpdf = (rand01() - rand01()) * lsb;
         double v = x;
         if (mode == shaped16) v -= err[ch];
+        if (mode == psycho16)
+        {
+            // hist[ch][pos[ch]] is e[n-1], the entries before it e[n-2], e[n-3], ...
+            double fb = 0.0;
+            for (int k = 0; k < kTaps; ++k) fb += kFw[k] * hist[ch][(size_t) ((pos[ch] - k + kTaps) % kTaps)];
+            v -= fb;
+        }
         const double q = std::round ((v + tpdf) / lsb) * lsb;
         if (mode == shaped16) err[ch] = q - v;
+        if (mode == psycho16)
+        {
+            // Keep the loop stable if the output ever clips hard: limit the error to a few LSB.
+            const double e = std::clamp (q - v, -4.0 * lsb, 4.0 * lsb);
+            pos[ch] = (pos[ch] + 1) % kTaps;
+            hist[ch][(size_t) pos[ch]] = e;
+        }
         return q;
     }
 
@@ -232,6 +267,8 @@ private:
     double err[2] {};
     static constexpr int kBlankAfter = 2400;
     int silentRun[2] {};
+    std::array<std::array<double, kTaps>, 2> hist {};
+    int pos[2] {};
     unsigned long long state = 0x9E3779B97F4A7C15ULL;
 };
 } // namespace mb

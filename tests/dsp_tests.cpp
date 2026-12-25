@@ -1617,6 +1617,90 @@ static void testGenreTargets()
     check (b.message.find ("Denser than typical Acoustic") != std::string::npos, "Auto Match summary: acoustic at PLR 6 is too dense", 6.0);
 }
 
+// Psychoacoustic (9-tap F-weighted) dither: noise moves out of 2-6 kHz.
+static void testPsychoDither()
+{
+    auto bandNoise = [] (int mode, double fs, double lo, double hi)
+    {
+        Dither d; d.setMode (mode, fs);
+        const size_t N = 1 << 15;
+        std::vector<std::complex<double>> x (N);
+        for (size_t i = 0; i < N + 4096; ++i)
+        {
+            const double in = 0.25 * std::sin (2 * kPi * 441.0 / fs * (double) i) + 1e-3 * std::sin (0.37 * (double) i);
+            const double e = d.process (in, 0) - in;
+            if (i >= 4096) x[i - 4096] = e * (0.5 - 0.5 * std::cos (2 * kPi * (double) (i - 4096) / (double) N));
+        }
+        for (size_t i = 1, j = 0; i < N; ++i) { size_t bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap (x[i], x[j]); }
+        for (size_t len = 2; len <= N; len <<= 1)
+        {
+            const std::complex<double> wl (std::cos (-2 * kPi / (double) len), std::sin (-2 * kPi / (double) len));
+            for (size_t i = 0; i < N; i += len)
+            {
+                std::complex<double> w (1);
+                for (size_t j = 0; j < len / 2; ++j) { const auto u = x[i + j], v = x[i + j + len / 2] * w; x[i + j] = u + v; x[i + j + len / 2] = u - v; w *= wl; }
+            }
+        }
+        double e = 0.0; int n = 0;
+        for (size_t b = 1; b < N / 2; ++b) { const double f = (double) b * fs / (double) N; if (f >= lo && f < hi) { e += std::norm (x[b]); ++n; } }
+        return 10.0 * std::log10 (e / std::max (1, n));
+    };
+    const double flat = bandNoise (Dither::tpdf16, 44100.0, 2000.0, 6000.0);
+    const double first = bandNoise (Dither::shaped16, 44100.0, 2000.0, 6000.0);
+    const double psy = bandNoise (Dither::psycho16, 44100.0, 2000.0, 6000.0);
+    check (psy < flat - 12.0, "psychoacoustic dither: 2-6 kHz noise at least 12 dB below flat TPDF (dB)", psy - flat);
+    check (psy < first - 6.0, "psychoacoustic dither: quieter at 2-6 kHz than first-order shaping (dB)", psy - first);
+    const double psyTop = bandNoise (Dither::psycho16, 44100.0, 16000.0, 22050.0);
+    check (std::isfinite (psyTop) && psyTop < flat + 40.0, "psychoacoustic dither: stable, noise pushed into the top octave (dB above flat)", psyTop - flat);
+    const double psy48 = bandNoise (Dither::psycho16, 48000.0, 2000.0, 6000.0);
+    check (psy48 < flat - 10.0, "psychoacoustic dither also works at 48 kHz (dB vs flat)", psy48 - flat);
+    const double hr = bandNoise (Dither::psycho16, 96000.0, 2000.0, 6000.0);
+    const double hr1 = bandNoise (Dither::shaped16, 96000.0, 2000.0, 6000.0);
+    check (std::abs (hr - hr1) < 1.5, "at 96 kHz it falls back to first-order shaping (dB difference)", hr - hr1);
+    // A full-scale clipped input must not make the loop run away.
+    Dither d; d.setMode (Dither::psycho16, 44100.0);
+    double worst = 0.0;
+    for (int i = 0; i < 44100; ++i) worst = std::max (worst, std::abs (d.process (i % 2 ? 1.0 : -1.0, 0)));
+    check (worst < 1.001, "psychoacoustic dither stays bounded on a full-scale square wave", worst);
+}
+
+// 12 dB/oct low cut: -3 dB at the corner, half the slope, less low-end group delay.
+static void testLowCutSlope()
+{
+    const double fs = 48000.0;
+    auto measure = [&] (int slope, double f, double& gdMs)
+    {
+        auto p = allOff(); p.eqOn = true; p.lowCutOn = true; p.lowCutHz = 30.0; p.lowCutSlope = slope; p.dcFilter = false;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs * 3;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.5 * std::sin (2 * kPi * f / fs * i); }, n, L, R);
+        double re = 0, im = 0, ri = 0, ii = 0;
+        for (int i = n / 2; i < n; ++i)
+        {
+            const double ph = 2 * kPi * f / fs * i;
+            re += L[(size_t) i] * std::cos (ph); im += L[(size_t) i] * std::sin (ph);
+            ri += 0.5 * std::sin (ph) * std::cos (ph); ii += 0.5 * std::sin (ph) * std::sin (ph);
+        }
+        const std::complex<double> h = std::complex<double> (re, im) / std::complex<double> (ri, ii);
+        gdMs = std::arg (h); // phase; turned into group delay below
+        return gainToDb (std::abs (h));
+    };
+    double ph24a, ph24b, ph12a, ph12b;
+    const double g24 = measure (0, 30.0, ph24a), g12 = measure (1, 30.0, ph12a);
+    check (std::abs (g24 + 3.01) < 0.3 && std::abs (g12 + 3.01) < 0.3, "low cut 24 and 12 dB/oct: -3 dB at the corner", g12);
+    const double a24 = measure (0, 15.0, ph24b), a12 = measure (1, 15.0, ph12b);
+    check (std::abs (a24 + 24.1) < 1.0 && std::abs (a12 + 12.3) < 1.0, "an octave below: about -24 dB vs -12 dB", a12);
+    // Group delay around 40-45 Hz from the phase difference (unwrapped by the small step).
+    double p1, p2, q1, q2;
+    measure (0, 40.0, p1); measure (0, 45.0, p2); measure (1, 40.0, q1); measure (1, 45.0, q2);
+    auto unwrap = [] (double d) { while (d > kPi) d -= 2 * kPi; while (d < -kPi) d += 2 * kPi; return d; };
+    // The correlation above yields the conjugate response, so the phase slope's sign is flipped.
+    // The chain latency adds the same delay to both, so the difference is the filters' alone.
+    const double gd24 = unwrap (p2 - p1) / (2 * kPi * 5.0) * 1000.0, gd12 = unwrap (q2 - q1) / (2 * kPi * 5.0) * 1000.0;
+    check (gd12 < gd24 - 3.0, "12 dB/oct: at least 3 ms less bass group delay at 40-45 Hz (ms, 24 vs 12)", gd24 - gd12);
+}
+
 int main()
 {
     testHalfband();
@@ -1645,6 +1729,8 @@ int main()
     testPsrCrest();
     testClipCurves();
     testGenreTargets();
+    testPsychoDither();
+    testLowCutSlope();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

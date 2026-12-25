@@ -10,7 +10,7 @@ using APVTS = juce::AudioProcessorValueTreeState;
 
 inline const juce::StringArray lookaheadChoices { "0.5 ms", "1 ms", "2 ms", "3 ms", "5 ms" };
 inline constexpr double lookaheadMs[] { 0.5, 1.0, 2.0, 3.0, 5.0 };
-inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped" };
+inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped", "16-bit psychoacoustic" };
 inline const juce::StringArray msChoices { "Stereo", "Mid", "Side" };
 inline juce::StringArray genreChoices()
 {
@@ -18,6 +18,7 @@ inline juce::StringArray genreChoices()
     for (int g = 0; g < mb::targets::numGenres; ++g) a.add (mb::targets::profile (g).name);
     return a;
 }
+inline const juce::StringArray lowCutSlopeChoices { "24 dB", "12 dB" };
 inline const juce::StringArray clipCurveChoices { "Smooth", "Firm", "Warm" };
 inline const juce::StringArray limStyleChoices { "Classic", "Clean", "Punchy", "Loud" };
 
@@ -117,6 +118,7 @@ inline APVTS::ParameterLayout createLayout()
     bo ("eqOn", "EQ On", true);
     bo ("lowCutOn", "Low Cut On", true);
     fl ("lowCutHz", "Low Cut Freq", freqRange (10.0f, 120.0f), 25.0f, "Hz");
+    ch ("lowCutSlope", "Low Cut Slope", lowCutSlopeChoices, 0);
     fl ("lowShelfHz", "Low Shelf Freq", freqRange (30.0f, 400.0f), 90.0f, "Hz");
     fl ("lowShelfDb", "Low Shelf Gain", { -12.0f, 12.0f, 0.01f }, 0.0f, "dB");
     fl ("lowMidHz", "Low Mid Freq", freqRange (80.0f, 2000.0f), 300.0f, "Hz");
@@ -239,7 +241,7 @@ public:
             return p;
         };
         inGain = r ("inGain");
-        eqOn = r ("eqOn"); lowCutOn = r ("lowCutOn"); lowCutHz = r ("lowCutHz");
+        eqOn = r ("eqOn"); lowCutOn = r ("lowCutOn"); lowCutHz = r ("lowCutHz"); lowCutSlope = r ("lowCutSlope");
         lowShelfHz = r ("lowShelfHz"); lowShelfDb = r ("lowShelfDb");
         lowMidHz = r ("lowMidHz"); lowMidDb = r ("lowMidDb"); lowMidQ = r ("lowMidQ");
         highMidHz = r ("highMidHz"); highMidDb = r ("highMidDb"); highMidQ = r ("highMidQ");
@@ -283,7 +285,7 @@ public:
         auto g = [] (const std::atomic<float>* a) { return (double) a->load (std::memory_order_relaxed); };
         auto b = [] (const std::atomic<float>* a) { return a->load (std::memory_order_relaxed) > 0.5f; };
         p.inputGainDb = g (inGain);
-        p.eqOn = b (eqOn); p.lowCutOn = b (lowCutOn); p.lowCutHz = g (lowCutHz);
+        p.eqOn = b (eqOn); p.lowCutOn = b (lowCutOn); p.lowCutHz = g (lowCutHz); p.lowCutSlope = (int) std::lround (g (lowCutSlope));
         p.lowShelfHz = g (lowShelfHz); p.lowShelfDb = g (lowShelfDb);
         p.lowMidHz = g (lowMidHz); p.lowMidDb = g (lowMidDb); p.lowMidQ = g (lowMidQ);
         p.highMidHz = g (highMidHz); p.highMidDb = g (highMidDb); p.highMidQ = g (highMidQ);
@@ -330,7 +332,7 @@ public:
 
 private:
     using P = std::atomic<float>*;
-    P inGain, eqOn, lowCutOn, lowCutHz, lowShelfHz, lowShelfDb, lowMidHz, lowMidDb, lowMidQ, highMidHz, highMidDb, highMidQ,
+    P inGain, eqOn, lowCutOn, lowCutHz, lowCutSlope, lowShelfHz, lowShelfDb, lowMidHz, lowMidDb, lowMidQ, highMidHz, highMidDb, highMidQ,
       highShelfHz, highShelfDb, stereoOn, width, monoBassOn, monoBassHz, mbOn, xoverLow, xoverHigh, mbAttack, mbRelease,
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
@@ -351,6 +353,7 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "eqOn", "EQ on/off (click-free crossfade)." },
         { "lowCutOn", "24 dB/oct low cut that removes sub-sonic rumble eating limiter headroom." },
         { "lowCutHz", "Low cut corner frequency. 20-30 Hz is typical for music." },
+        { "lowCutSlope", "How steeply the Low Cut removes rumble. 24 dB/oct is the most thorough; 12 dB/oct is gentler and shifts the timing of the deep bass less (less phase shift), for a tighter-sounding low end." },
         { "lowShelfHz", "Low shelf corner frequency." }, { "lowShelfDb", "Low shelf gain. Keep moves small (+/-1-2 dB)." },
         { "lowMidHz", "Low-mid bell frequency (mud lives around 200-400 Hz)." }, { "lowMidDb", "Low-mid bell gain." },
         { "lowMidQ", "Low-mid bell width. Lower Q = broader." },
@@ -397,7 +400,7 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "limLink", "How much the left and right channels are limited together. 100 % keeps the stereo image rock steady; lower values are a little louder and wider but the image can shift on one-sided hits." },
         { "limTransients", "Keeps more of each drum hit's attack by turning it down later and faster. Punchier, but a little more distortion on bass-heavy material. The ceiling is still guaranteed." },
         { "truePeak", "Detect inter-sample (true) peaks with 16x interpolation." },
-        { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither." },
+        { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither. 16-bit psychoacoustic moves the noise away from the frequencies the ear hears best (quietest-sounding; 44.1/48 kHz, other rates use 16-bit shaped)." },
         { "liveMode", "Live mode: lowest latency (about 0.5 ms) for tracking or performing through the master bus. Uses a sample-peak limiter (inter-sample peaks aren't caught) and turns off oversampling. Switch it off before exporting." },
         { "targetLufs", "Integrated loudness target for Auto Match. Streaming: -14, Apple: -16, broadcast: -23." },
         { "genre", "The music's genre. Used to check whether the master's dynamics (PLR and LRA) are in the usual range for that style. Changes no sound." },

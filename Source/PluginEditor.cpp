@@ -394,7 +394,8 @@ float Analyzer::eqResponseDb (float f) const
     if (get ("lowCutOn") > 0.5)
     {
         const double r = get ("lowCutHz") / f;
-        db += -10.0 * std::log10 (1.0 + std::pow (r, 8.0)); // 4th-order Butterworth
+        // 4th-order Butterworth, or 2nd-order at 12 dB/oct
+        db += -10.0 * std::log10 (1.0 + std::pow (r, get ("lowCutSlope") > 0.5 ? 4.0 : 8.0));
     }
     using T = mb::MatchedBiquad::Type;
     mb::MatchedBiquad b;
@@ -1380,7 +1381,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     eq.addKnob ("lowMidDb", "Low Mid");
     eq.addToggle ("dcFilter", "DC Filter");
     eq.addKnob ("highMidDb", "High Mid");
-    eq.addSpacer();
+    eq.addChoice ("lowCutSlope", "LC Slope");
     eq.addKnob ("highShelfDb", "Air");
 
     stereo.addKnob ("lowWidth", "Low Width");

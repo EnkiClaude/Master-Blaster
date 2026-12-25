@@ -54,6 +54,7 @@ struct ChainParams
 
     bool eqOn = true;
     bool lowCutOn = true;     double lowCutHz = 25.0;
+    int lowCutSlope = 0;      // 0 = 24 dB/oct (Butterworth), 1 = 12 dB/oct (less low-end phase shift)
     double lowShelfHz = 90.0,  lowShelfDb = 0.0;
     double lowMidHz = 300.0,   lowMidDb = 0.0,  lowMidQ = 0.7;
     double highMidHz = 3000.0, highMidDb = 0.0, highMidQ = 0.7;
@@ -490,10 +491,20 @@ private:
         if (! anyChange && coeffsValid) return;
         coeffsValid = true;
 
+        if (params.lowCutSlope != lowCutSlopeApplied)
+        {
+            for (auto& ch : lowCut) for (auto& f : ch) f.reset(); // the other topology's state is stale
+            lowCutSlopeApplied = params.lowCutSlope;
+        }
         for (auto& ch : lowCut)
         {
-            ch[0].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 0.54119610014619698, 0.0, fs);
-            ch[1].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 1.3065629648763766, 0.0, fs);
+            if (params.lowCutSlope == 1)
+                ch[0].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 0.70710678118654752, 0.0, fs);
+            else
+            {
+                ch[0].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 0.54119610014619698, 0.0, fs);
+                ch[1].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 1.3065629648763766, 0.0, fs);
+            }
         }
         using T = MatchedBiquad::Type;
         for (auto& ch : eq)
@@ -540,7 +551,7 @@ private:
         glue.setParams (p.compThreshDb, p.compRatio, p.compKneeDb, p.compAttackMs, p.compReleaseMs, 5.0, p.compAutoRelease, p.compStyle);
         limiter.setParams (p.limOn ? p.limCeilingDb : 60.0, p.limReleaseMs, p.autoRelease, p.truePeak);
         limiter.setCharacter (p.limStyle, p.limLink, p.limTransients);
-        dither.setMode (p.dither);
+        dither.setMode (p.dither, fs);
     }
 
     // A module (or a mode's copy of it) only runs while it is audible: on, or
@@ -667,8 +678,16 @@ private:
         if (act.lowCut)
         {
             const double lc = v (kWetLowCut);
-            l = mix (l, lowCut[0][1].process (lowCut[0][0].process (l)), lc);
-            r = mix (r, lowCut[1][1].process (lowCut[1][0].process (r)), lc);
+            if (params.lowCutSlope == 1)
+            {
+                l = mix (l, lowCut[0][0].process (l), lc);
+                r = mix (r, lowCut[1][0].process (r), lc);
+            }
+            else
+            {
+                l = mix (l, lowCut[0][1].process (lowCut[0][0].process (l)), lc);
+                r = mix (r, lowCut[1][1].process (lowCut[1][0].process (r)), lc);
+            }
         }
         if (act.eqLR || act.eqM || act.eqS)
         {
@@ -1212,6 +1231,7 @@ private:
     bool coeffsValid = false;
 
     std::array<std::array<Svf, 2>, 2> lowCut;
+    int lowCutSlopeApplied = 0;
     std::array<std::array<MatchedBiquad, 4>, 4> eq;       // channels L, R, M, S
     std::array<std::array<MatchedBiquad, MatchEq::kBands>, 2> matchEq;
     LR4Crossover monoBassXo;
