@@ -293,6 +293,12 @@ v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. T
 * **EQ automation (P3).**
   * Coefficients now update every 16 samples instead of 32. Toggling a bell's gain by 6 dB, the stepping products drop from −67 to −78 dBc, for about 2 % more CPU (only while parameters move).
   * The dynamic EQ bands already apply their gain per sample, so they had no stepping.
+* **Dynamic EQ upgrades (P2).** Per-band Shape (Bell, or first-order Low / High shelf: monotonic, no corner bump) and Detect (the detector ±3 octaves away from the band, e.g. a 1 kHz band keyed from 125 Hz). The defaults are bit-exact with v1.8.
+* **Multiband limiting (P2).**
+  * The Limiter's Multiband choice: a 3-band pre-limiter in front of the true-peak limiter, which keeps the ceiling guarantee.
+  * On a kick + hi-hat test at Medium, the hi-hat ducks 2.3 dB instead of 9.2 dB, at equal loudness.
+  * THD at most 0.005 % (40 Hz, 6 dB GR), 0 allocations, 2.5 ms extra latency only while on.
+  * See `docs/notes/multiband-limiting.md`.
 * **CI note.** One Linux pluginval run segfaulted after its last test (at exit). The rerun and 17 local runs (12 under gdb, including with the same seed) all passed, so it is treated as a flake for now.
 
-**Still open:** multiband limiting, Dynamic EQ shelves / separate sidechain, codec preview, linear-phase / HQ modes, high-sample-rate oversampling reduction.
+**Still open:** codec preview, linear-phase / HQ modes, high-sample-rate oversampling reduction, per-band readout for multiband limiting.
