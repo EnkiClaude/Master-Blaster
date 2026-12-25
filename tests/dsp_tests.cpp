@@ -2,6 +2,7 @@
 #include "../Source/dsp/MasterChain.h"
 #include "../Source/dsp/AutoMatch.h"
 #include "../Source/dsp/Streaming.h"
+#include "../Source/dsp/MultibandLimiter.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -1842,6 +1843,64 @@ static void testDynShelvesAndDetect()
            "Detect -3 oct: 1 kHz cut only while 125 Hz is loud (dB)", keyed);
 }
 
+// Multiband pre-limiter prototype (not in the chain yet).
+static void testMultibandLimiter()
+{
+    const double fs = 48000.0;
+    // 1. Below its ceilings it is an allpass: flat magnitude at every frequency.
+    double worst = 0.0;
+    for (double f : { 40.0, 120.0, 400.0, 2000.0, 5000.0, 12000.0 })
+    {
+        MultibandLimiter m; m.prepare (fs, 2.0); m.setParams (-1.0, 0.75, 80.0, true, 1.0);
+        double eIn = 0, eOut = 0;
+        const int n = (int) fs;
+        for (int i = 0; i < n; ++i)
+        {
+            const double x = 0.1 * std::sin (2 * kPi * f / fs * i);
+            double l = x, r = x;
+            m.process (l, r);
+            if (i > n / 2) { eIn += x * x; eOut += l * l; }
+        }
+        worst = std::max (worst, std::abs (10.0 * std::log10 (eOut / eIn)));
+    }
+    check (worst < 0.02, "multiband limiter below its ceilings: flat (worst dB)", worst);
+
+    // 2. A loud kick with hi-hat and 1 kHz tones: the hi-hat is ducked much less than by the wideband limiter alone,
+    //    the loudness is about the same, and the output ceiling still holds.
+    auto run = [&] (bool useMb, double& hatGrMax, double& rmsDb, double& tpDb)
+    {
+        TruePeakLimiter out; out.prepare (fs, 2.0); out.setParams (-1.0, 80.0, true, true); out.setCharacter (1, 1.0, 0.0);
+        MultibandLimiter m; m.prepare (fs, 2.0); m.setParams (-1.0, 0.75, 80.0, true, 1.0);
+        TruePeakDetector det;
+        const double drive = dbToGain (8.0);
+        const int n = (int) fs * 4;
+        hatGrMax = 0.0; double e = 0.0, tp = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double t = (i % 24000) / fs;
+            const double kick = 0.9 * std::exp (-t / 0.08) * std::sin (2 * kPi * (50 + 80 * std::exp (-t / 0.01)) * t);
+            const double x = drive * (kick + 0.08 * std::sin (2 * kPi * 1000.0 / fs * i) + 0.06 * std::sin (2 * kPi * 8000.0 / fs * i));
+            double l = x, r = x;
+            if (useMb) m.process (l, r);
+            out.process (l, r);
+            tp = std::max (tp, det.process (l));
+            if (i > n / 2)
+            {
+                hatGrMax = std::max (hatGrMax, out.getReductionDb() + (useMb ? m.getBandReductionDb (2) : 0.0));
+                e += l * l;
+            }
+        }
+        rmsDb = 10.0 * std::log10 (e / (n / 2)); tpDb = gainToDb (tp);
+    };
+    double hatW, rmsW, tpW, hatM, rmsM, tpM;
+    run (false, hatW, rmsW, tpW);
+    run (true, hatM, rmsM, tpM);
+    std::printf ("       (hi-hat reduction: wideband %.2f dB, multiband 75 %% %.2f dB; rms %.2f vs %.2f dBFS)\n", hatW, hatM, rmsW, rmsM);
+    check (hatM < 0.5 * hatW, "multiband 75 %: hi-hat ducked less than half as much as wideband only (dB)", hatM);
+    check (std::abs (rmsM - rmsW) < 0.5, "multiband 75 %: loudness within 0.5 dB of wideband only (dB)", rmsM - rmsW);
+    check (tpM <= -1.0 + 0.07, "multiband + output limiter: true peak at or below the ceiling (dBTP)", tpM);
+}
+
 int main()
 {
     testHalfband();
@@ -1875,6 +1934,7 @@ int main()
     testBandAudition();
     testEqAutomationProducts();
     testDynShelvesAndDetect();
+    testMultibandLimiter();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }
