@@ -18,6 +18,7 @@
 #include "Filters.h"
 #include "Oversampling.h"
 #include "Dynamics.h"
+#include "MultibandLimiter.h"
 #include "Loudness.h"
 #include "MatchEq.h"
 #include <array>
@@ -108,6 +109,8 @@ struct ChainParams
     bool autoRelease = true, truePeak = true;
     int limStyle = 0;           // TruePeakLimiter::Style (the plugin's default for new instances is Clean)
     double limLink = 1.0, limTransients = 0.0;
+    bool limMbOn = false;       // multiband pre-limiting (adds its lookahead to the latency while on)
+    double limMbAmount = 0.75;  // 0..1
 
     int dither = 0; // Dither::Mode
     int compare = 0; // 0 processed, 1 level-matched bypass, 2 delta (processed minus level-matched dry)
@@ -215,6 +218,9 @@ public:
         currentLookahead = currentLive ? kLiveLookaheadMs : params.lookaheadMs;
         limiter.setLive (currentLive);
         limiter.setLookahead (currentLookahead);
+        mbLimiter.prepare (sr, kMaxLookaheadMs);
+        mbLimiter.setLookahead (currentLookahead);
+        currentMb = mbWanted();
         loud.prepare (sr);
         for (auto& d : satBypassDelay) d.prepare (satLatency + 1);
         for (auto& d : clipBypassDelay) d.prepare (satLatency + 1);
@@ -223,7 +229,7 @@ public:
         for (auto& d : dc) d.setup (2.0, sr);
         for (auto& d : dcFilter) d.setup (3.0, sr);
         for (auto& d : clipDc) d.setup (5.0, sr);
-        const int maxLatency = 4 * satLatency + TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr) + 4;
+        const int maxLatency = 4 * satLatency + 2 * (TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr)) + 4;
         for (auto& d : dryDelay) { d.prepare (maxLatency); d.setDelay (getLatencySamples()); }
         setupKWeighting (sr);
         autoMakeupCoef = msToCoef (2500.0, sr);
@@ -281,6 +287,7 @@ public:
         for (auto& d : clipDc) d.reset();
         for (auto& k : kw) k.reset();
         limiter.reset();
+        mbLimiter.reset();
         dither.reset();
         loud.resetAll();
         outTp[0].reset(); outTp[1].reset();
@@ -321,7 +328,8 @@ public:
     // delay, so the total never depends on which effects are in the chain.
     int getLatencySamples() const noexcept
     {
-        return 2 * osLatency() + (second ? 2 * second->osLatency() : 0) + limiter.getLatency();
+        return 2 * osLatency() + (second ? 2 * second->osLatency() : 0) + limiter.getLatency()
+               + (currentMb ? mbLimiter.getLatency() : 0);
     }
 
     // Returns true when the latency changed (new lookahead), so the host must be told.
@@ -329,11 +337,13 @@ public:
     bool applyLookaheadIfChanged()
     {
         const double look = params.liveMode ? kLiveLookaheadMs : params.lookaheadMs;
-        if (look == currentLookahead && params.liveMode == currentLive) return false;
+        if (look == currentLookahead && params.liveMode == currentLive && mbWanted() == currentMb) return false;
         currentLookahead = look;
         currentLive = params.liveMode;
         limiter.setLive (currentLive);
         limiter.setLookahead (currentLookahead);
+        mbLimiter.setLookahead (currentLookahead); // also resets it
+        currentMb = mbWanted();
         applyOsLatency();
         if (second) { second->currentLive = currentLive; second->applyOsLatency(); }
         for (auto& d : dryDelay) { d.setDelay (getLatencySamples()); d.reset(); }
@@ -413,6 +423,10 @@ private:
     bool secondary = false;
     std::unique_ptr<MasterChain> second;     // the second copies of the effects
     bool currentLive = false;
+    // Multiband limiting runs when switched on with the limiter on, except in Live mode (it needs lookahead).
+    bool currentMb = false;
+    bool mbWanted() const noexcept { return params.limMbOn && params.limOn && ! params.liveMode; }
+    MultibandLimiter mbLimiter;
     int osLatency() const noexcept { return currentLive ? 0 : satLatency; }
     void applyOsLatency() noexcept
     {
@@ -570,6 +584,7 @@ private:
         glue.setParams (p.compThreshDb, p.compRatio, p.compKneeDb, p.compAttackMs, p.compReleaseMs, 5.0, p.compAutoRelease, p.compStyle);
         limiter.setParams (p.limOn ? p.limCeilingDb : 60.0, p.limReleaseMs, p.autoRelease, p.truePeak);
         limiter.setCharacter (p.limStyle, p.limLink, p.limTransients);
+        mbLimiter.setParams (p.limCeilingDb, p.limMbAmount, p.limReleaseMs, p.autoRelease, p.limLink);
         dither.setMode (p.dither, fs);
     }
 
@@ -1123,7 +1138,9 @@ private:
         l *= lg; r *= lg;
 
 
-        // Limiter
+        // Limiter (with the optional multiband stage in front: it decides which band gives way;
+        // the true-peak limiter after it still guarantees the ceiling)
+        if (currentMb) mbLimiter.process (l, r);
         limiter.process (l, r);
         if (params.limOn)
         {

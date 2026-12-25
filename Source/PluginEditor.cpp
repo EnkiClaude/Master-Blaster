@@ -1523,6 +1523,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     lim.addToggle ("truePeak", "True Peak");
     lim.addChoice ("dither", "Dither");
     lim.addToggle ("liveMode", "Live");
+    lim.addChoice ("limMb", "Multiband");
     clip.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                  { "", [&m] { return m.clip.load(); } } }),
                              70);

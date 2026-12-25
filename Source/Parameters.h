@@ -19,6 +19,7 @@ inline juce::StringArray genreChoices()
     return a;
 }
 inline const juce::StringArray lowCutSlopeChoices { "24 dB", "12 dB" };
+inline const juce::StringArray limMbChoices { "Off", "Light", "Medium", "Strong" };
 inline const juce::StringArray clipCurveChoices { "Smooth", "Firm", "Warm" };
 inline const juce::StringArray limStyleChoices { "Classic", "Clean", "Punchy", "Loud" };
 
@@ -79,7 +80,7 @@ inline bool isGlobalParam (const juce::String& id)
 {
     static const juce::StringArray globals { "inGain", "limOn", "limGain", "limCeiling", "limRelease", "lookahead",
                                              "autoRelease", "truePeak", "dither", "targetLufs", "genre", "liveMode", "dcFilter",
-                                             "limStyle", "limLink", "limTransients" };
+                                             "limStyle", "limLink", "limTransients", "limMb" };
     return globals.contains (id) || id.startsWith ("match");
 }
 inline juce::String paramIdForCopy (const juce::String& id, int copy)
@@ -218,6 +219,7 @@ inline APVTS::ParameterLayout createLayout()
     ch ("limStyle", "Limiter Style", limStyleChoices, 1);
     fl ("limLink", "Stereo Link", { 0.0f, 100.0f, 1.0f }, 100.0f, "%");
     fl ("limTransients", "Transients", { 0.0f, 100.0f, 1.0f }, 0.0f, "%");
+    ch ("limMb", "Multiband Limiting", limMbChoices, 0);
 
     fl ("targetLufs", "Target Loudness", { -24.0f, -5.0f, 0.1f }, -14.0f, "LUFS");
     ch ("genre", "Genre", genreChoices(), 0);
@@ -282,7 +284,7 @@ public:
         limOn = r ("limOn"); limGain = r ("limGain"); limCeiling = r ("limCeiling"); limRelease = r ("limRelease");
         lookahead = r ("lookahead"); autoRelease = r ("autoRelease"); truePeak = r ("truePeak"); dither = r ("dither");
         liveMode = r ("liveMode"); dcFilter = r ("dcFilter");
-        limStyle = r ("limStyle"); limLink = r ("limLink"); limTransients = r ("limTransients");
+        limStyle = r ("limStyle"); limLink = r ("limLink"); limTransients = r ("limTransients"); limMb = r ("limMb");
     }
 
     void read (mb::ChainParams& p) const noexcept
@@ -334,6 +336,11 @@ public:
         p.liveMode = b (liveMode);
         p.dcFilter = b (dcFilter);
         p.limStyle = juce::jlimit (0, 3, (int) std::lround (g (limStyle)));
+        {
+            static constexpr double mbAmount[] { 0.0, 0.4, 0.75, 1.0 };
+            const int m = juce::jlimit (0, 3, (int) std::lround (g (limMb)));
+            p.limMbOn = m > 0; p.limMbAmount = mbAmount[m];
+        }
         p.limLink = g (limLink) * 0.01; p.limTransients = g (limTransients) * 0.01;
     }
 
@@ -344,7 +351,7 @@ private:
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
-    P clipOn, clipLevel, clipSoft, clipCurve, clipAsym, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients;
+    P clipOn, clipLevel, clipSoft, clipCurve, clipAsym, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients, limMb;
     P lowWidth, midWidth, highWidth, safeWidth;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
@@ -405,6 +412,7 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "autoRelease", "Program-dependent limiter release: adapts to the music. Off = the Release knob exactly." },
         { "limStyle", "Limiter character. Clean: the most transparent, with almost no bass distortion. Punchy: faster recovery and sharper drums. Loud: loudest and densest, with more distortion. Classic: the limiter from Master Blaster 1.6 and earlier." },
         { "limLink", "How much the left and right channels are limited together. 100 % keeps the stereo image rock steady; lower values are a little louder and wider but the image can shift on one-sided hits." },
+        { "limMb", "Limits low, mid and high separately before the final limiter, so a loud kick or bass turns down mainly the low end instead of ducking the hi-hats and vocal with it. Light / Medium / Strong set how much the bands take over. Adds the lookahead to the latency while on; off in Live mode." },
         { "limTransients", "Keeps more of each drum hit's attack by turning it down later and faster. Punchier, but a little more distortion on bass-heavy material. The ceiling is still guaranteed." },
         { "truePeak", "Detect inter-sample (true) peaks with 16x interpolation." },
         { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither. 16-bit psychoacoustic moves the noise away from the frequencies the ear hears best (quietest-sounding; 44.1/48 kHz, other rates use 16-bit shaped)." },

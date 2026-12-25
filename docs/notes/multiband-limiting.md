@@ -1,6 +1,6 @@
 # Multiband limiting: design notes
 
-Status: the DSP prototype (`Source/dsp/MultibandLimiter.h`) and its tests are done. It is not yet in the chain or the UI.
+Status: in the chain as the Limiter panel's **Multiband** choice (Off / Light 40 % / Medium 75 % / Strong 100 %). It is off by default and bit-exact when off. It adds its latency (true-peak detector delay + lookahead, 119 samples at 48 kHz with 2 ms) only while on, and is skipped in Live mode. CPU with every module on: 11.9 % to 13.1 % of a core.
 
 ## Why
 
@@ -47,11 +47,8 @@ At 75 % the hi-hat is ducked a quarter as much and the master is slightly *loude
 
 ## Still to do
 
-1. **Chain integration.**
-   * A "Multiband" toggle in the Limiter panel header (it adds the band limiters' latency: the true-peak detector delay + lookahead) and an Amount knob in the free slot of the Limiter panel.
-   * Off by default and bit-exact when off: the stage is skipped entirely.
-   * The toggle, not the knob, changes latency, so automating Amount never re-syncs the host.
+1. ~~Chain integration~~ (done: one choice control instead of a toggle + knob, so latency only changes when it crosses Off).
 2. Per-band gain-reduction readout in the limiter header.
-3. Live mode: skip the stage (it needs lookahead).
+3. ~~Live mode: skip the stage~~ (done).
 4. Audit numbers on music-like material (IMD, LF THD, CPU) and the allocation check (0 heap allocations).
 5. Consider exposing the crossovers (default 120 Hz / 5 kHz; 150 Hz may suit kick-heavy genres better).

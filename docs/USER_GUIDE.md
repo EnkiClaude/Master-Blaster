@@ -152,6 +152,10 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
 * **Release / Auto Rel:** leave Auto Rel on. With Auto Rel off, the limiter uses the Release time exactly.
 * **Link:** how much the left and right channels are limited together. 100% (default) keeps the stereo image rock steady. Lower values are a little louder and wider, but a loud hit on one side can make the image shift.
 * **Transients:** keeps more of each drum hit's attack by turning it down later and faster. Punchier, with a bit more distortion on bass-heavy songs. The Ceiling is still guaranteed.
+* **Multiband:** limits the low, mid and high frequencies separately before the final limiter. With a normal limiter every loud kick turns the *whole* song down, so the hi-hats and vocal dip with it. With Multiband on, mainly the low end gives way. In our tests, *Medium* dipped the hi-hats about 2 dB instead of 9 dB, at the same loudness.
+  * **Off** (default), **Light**, **Medium**, **Strong**: how much the bands take over. Medium is a good start for kick-heavy music.
+  * It adds about 2.5 ms of latency while on (your DAW compensates automatically). It is switched off in **Live** mode.
+  * The Ceiling is still guaranteed by the final limiter.
 * **Lookahead:** 2 ms is a good default. Longer is smoother on drums but adds a little delay.
 * **True Peak:** keep on. It catches peaks that occur *between* samples, which would otherwise distort after MP3/AAC conversion.
 * **Live:** lowest-latency mode (about 0.5 ms) for recording or performing through Master Blaster. It uses a simpler sample-peak limiter and switches off oversampling, so **turn it off before you export** your final master.

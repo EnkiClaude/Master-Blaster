@@ -1901,6 +1901,39 @@ static void testMultibandLimiter()
     check (tpM <= -1.0 + 0.07, "multiband + output limiter: true peak at or below the ceiling (dBTP)", tpM);
 }
 
+// Multiband limiting in the chain: latency only while on, skipped in Live mode, ceiling holds.
+static void testMultibandInChain()
+{
+    const double fs = 48000.0;
+    ChainParams p; p.limGainDb = 10.0;
+    MasterChain c; c.setParams (p); c.prepare (fs);
+    const int base = c.getLatencySamples();
+    p.limMbOn = true; p.limMbAmount = 0.75; c.setParams (p);
+    const bool changed = c.applyLookaheadIfChanged();
+    const int withMb = c.getLatencySamples();
+    check (changed && withMb > base, "multiband on: latency reported and increased (samples)", withMb - base);
+    p.liveMode = true; c.setParams (p); c.applyLookaheadIfChanged();
+    const int live = c.getLatencySamples();
+    p.liveMode = false; c.setParams (p); c.applyLookaheadIfChanged();
+    check (live < base, "multiband is skipped in Live mode (latency below the normal base)", live);
+    check (c.getLatencySamples() == withMb, "multiband back on after Live: same latency", c.getLatencySamples());
+    // Kick + tones driven 10 dB: true peak at or below the ceiling with multiband on.
+    TruePeakDetector det;
+    std::vector<double> L, R;
+    runChain (c, [&] (int i, double& l, double& r)
+    {
+        const double t = (i % 24000) / fs;
+        const double kick = 0.9 * std::exp (-t / 0.08) * std::sin (2 * kPi * (50 + 80 * std::exp (-t / 0.01)) * t);
+        l = kick + 0.08 * std::sin (2 * kPi * 1000.0 / fs * i) + 0.06 * std::sin (2 * kPi * 8000.0 / fs * i);
+        r = kick + 0.07 * std::sin (2 * kPi * 1500.0 / fs * i);
+    }, (int) fs * 3, L, R);
+    double tp = 0.0;
+    for (size_t i = (size_t) fs; i < L.size(); ++i) tp = std::max ({ tp, det.process (L[i]) });
+    check (gainToDb (tp) <= -1.0 + 0.07, "chain with multiband limiting: true peak at or below the ceiling (dBTP)", gainToDb (tp));
+    p.limMbOn = false; c.setParams (p); c.applyLookaheadIfChanged();
+    check (c.getLatencySamples() == base, "multiband off: latency back to normal", c.getLatencySamples());
+}
+
 int main()
 {
     testHalfband();
@@ -1935,6 +1968,7 @@ int main()
     testEqAutomationProducts();
     testDynShelvesAndDetect();
     testMultibandLimiter();
+    testMultibandInChain();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }
