@@ -1741,6 +1741,49 @@ static void testBandAudition()
     check (diff == 0.0, "audition off again: output bit-exact after the fade", diff);
 }
 
+// Moving EQ: coefficient stepping products (every kChunk samples) stay low.
+static void testEqAutomationProducts()
+{
+    const double fs = 48000.0;
+    auto p = allOff(); p.eqOn = true; p.lowCutOn = false; p.highMidHz = 1500.0; p.highMidQ = 1.0;
+    MasterChain c; c.setParams (p); c.prepare (fs);
+    const size_t N = 1 << 16;
+    std::vector<double> out, L (256), R (256);
+    long t = 0;
+    for (size_t done = 0; done < N + 16384; done += 256)
+    {
+        p.highMidDb = ((t / 4800) % 2) ? 6.0 : 0.0; // toggles every 100 ms; the 20 ms smoother ramps it
+        c.setParams (p);
+        for (int i = 0; i < 256; ++i) L[(size_t) i] = R[(size_t) i] = 0.3 * std::sin (2 * kPi * 1000.0 / fs * (double) (t + i));
+        c.process (L.data(), R.data(), 256); t += 256;
+        if (done >= 16384) out.insert (out.end(), L.begin(), L.end());
+    }
+    std::vector<std::complex<double>> x (N);
+    for (size_t i = 0; i < N; ++i) x[i] = out[i] * (0.5 - 0.5 * std::cos (2 * kPi * (double) i / (double) N));
+    for (size_t i = 1, j = 0; i < N; ++i) { size_t bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap (x[i], x[j]); }
+    for (size_t len = 2; len <= N; len <<= 1)
+    {
+        const std::complex<double> wl (std::cos (-2 * kPi / (double) len), std::sin (-2 * kPi / (double) len));
+        for (size_t i = 0; i < N; i += len)
+        {
+            std::complex<double> w (1);
+            for (size_t j = 0; j < len / 2; ++j) { const auto u = x[i + j], v = x[i + j + len / 2] * w; x[i + j] = u + v; x[i + j + len / 2] = u - v; w *= wl; }
+        }
+    }
+    // Ignore the intended gain movement (sidebands within 300 Hz of the tone and its harmonics).
+    double ref = 0.0, worst = 0.0;
+    const double bin = fs / (double) N;
+    for (size_t b = 1; b < N / 2; ++b)
+    {
+        const double f = (double) b * bin, m = std::abs (x[b]);
+        if (std::abs (f - 1000.0) < 60.0) ref = std::max (ref, m);
+        else if (f > 20.0 && f < 20000.0 && std::abs (f - 1000.0) > 300.0 && std::abs (f - 2000.0) > 300.0 && std::abs (f - 3000.0) > 300.0)
+            worst = std::max (worst, m);
+    }
+    const double dbc = gainToDb (worst / ref, -300.0);
+    check (dbc < -75.0, "EQ gain automation: stepping products below -75 dBc", dbc);
+}
+
 int main()
 {
     testHalfband();
@@ -1772,6 +1815,7 @@ int main()
     testPsychoDither();
     testLowCutSlope();
     testBandAudition();
+    testEqAutomationProducts();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

@@ -273,9 +273,26 @@ v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. T
 * It applies after the meters, so it can't feed back. With it off, the output is bit-exact.
 * The reference values for Apple's turn-up rule, Amazon, Tidal and Deezer are as widely reported, not confirmed. See `docs/notes/streaming-preview.md`.
 
-**Still open:**
-* multiband limiting,
-* codec preview,
-* linear-phase / HQ modes,
-* genre targets,
-* the P3 polish items.
+**Still open** at v1.8: multiband limiting, codec preview, linear-phase / HQ modes, genre targets, the P3 polish items.
+
+## Work since v1.8 (on the development branch, not yet released)
+
+* **Meters (P3).** PSR (true peak against the last 3 s of loudness) with its minimum since Reset, crest factor, and a short-term-max marker on the history graph. Calibrated on a stereo 997 Hz sine: crest 3.01 dB, PSR 0.00 dB.
+* **Clipper character (P3).**
+  * Curves: Smooth (v1.8, the default), Firm (cubic, reaches the threshold exactly) and Warm (arctan).
+  * Asymmetry: up to 6 dB lower negative threshold, giving a 2nd harmonic at −18 dBc. What the clipper removes is high-passed at 5 Hz, so no DC reaches the output.
+  * Aliasing stays below −91 dBc for every curve and asymmetry (10 kHz, 6 dB over, 44.1 kHz). The default is bit-exact with v1.8.
+* **Genre targets (P2).**
+  * 8 genre profiles (typical loudness, PLR and LRA windows) and a platform target menu.
+  * A safe-zone verdict in the meters, the Auto Match summary and the report. It sets no sound.
+* **Low-end phase (P3).** 12 dB/oct Low Cut option: about 4.9 ms less group delay at 40–45 Hz with a 30 Hz corner.
+* **Dither (P3).**
+  * Auto-blank already existed.
+  * New 16-bit psychoacoustic mode (9-tap F-weighted, 44.1/48 kHz): 2–6 kHz noise 19 dB below flat TPDF and 15 dB below first-order shaping. It stays bounded on full-scale square waves.
+* **Band audition (P2).** Alt/Option-drag an EQ or Dynamic EQ frequency knob to hear only that band. It is monitoring only and bit-exact when off.
+* **EQ automation (P3).**
+  * Coefficients now update every 16 samples instead of 32. Toggling a bell's gain by 6 dB, the stepping products drop from −67 to −78 dBc, for about 2 % more CPU (only while parameters move).
+  * The dynamic EQ bands already apply their gain per sample, so they had no stepping.
+* **CI note.** One Linux pluginval run segfaulted after its last test (at exit). The rerun and 17 local runs (12 under gdb, including with the same seed) all passed, so it is treated as a flake for now.
+
+**Still open:** multiband limiting, Dynamic EQ shelves / separate sidechain, codec preview, linear-phase / HQ modes, high-sample-rate oversampling reduction.
