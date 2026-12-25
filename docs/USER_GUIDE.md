@@ -73,6 +73,7 @@ Every section has an **ON** button in its top-right corner. Turning a section of
 * **Input:** level going in. Leave at 0 unless your mix is very quiet or very loud.
 * **Low Cut:** removes deep rumble you can't hear but that wastes loudness. 20–30 Hz is safe for music.
 * **LC Slope:** how steeply the Low Cut works. **24 dB** (default) removes rumble most thoroughly. **12 dB** is gentler and delays the deep bass less (about 5 ms less at 40 Hz), which can make the kick and bass feel tighter.
+* **Hear one band:** hold **Alt** (**Option** on a Mac) while dragging a frequency knob (Low Freq, LM Freq, HM Freq, Air Freq, or a Dynamic EQ band's Freq). You hear only the part of the sound that band works on, which makes it easy to find a boomy or harsh spot. Let go to hear everything again. This affects only what you hear, never the meters or your export.
 * **Low / Low Mid / High Mid / Air:** broad tone controls. Small moves (±1–2 dB) are usually all a master needs.
   * Muddy? Try **Low Mid −1 dB around 250–400 Hz**.
   * Dull? Try **Air +1 dB**.

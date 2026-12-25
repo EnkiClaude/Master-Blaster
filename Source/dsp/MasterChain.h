@@ -111,6 +111,11 @@ struct ChainParams
     int compare = 0; // 0 processed, 1 level-matched bypass, 2 delta (processed minus level-matched dry)
     int monitor = 0; // 0 stereo, 1 mono (L+R)/2, 2 side only (L-R)/2 on both speakers
     double previewGainDb = 0.0; // streaming preview: monitoring-only output gain (0 = off, bit-exact)
+    // Band audition (monitoring only): hear just the region an EQ band works on while
+    // its frequency knob is dragged. 0 Hz = off. Kind: 0 bell (band-pass from Q), 1 below
+    // (low shelf), 2 above (high shelf).
+    double auditionHz = 0.0, auditionQ = 0.7071;
+    int auditionKind = 0;
 };
 
 // One half of the clipper's curve (input a >= 0): linear up to k0, then a knee
@@ -224,6 +229,7 @@ public:
         corrDecay = msToCoef (300.0, sr);
         psrBucketLen = std::max (1, (int) std::lround (0.1 * sr));
         previewCoef = msToCoef (100.0, sr);
+        auditionStep = 1.0 / (0.02 * sr); // 20 ms linear fade
         wXo[0].setup (kWidthXoLowHz, sr); wXo[1].setup (kWidthXoHighHz, sr);
         wXoAp.setup (kWidthXoHighHz, sr);
         wMidAp[0].setup (kWidthXoLowHz, sr); wMidAp[1].setup (kWidthXoHighHz, sr);
@@ -241,6 +247,7 @@ public:
         if (second) second->reset();
         for (auto& d : listenDelay) d.reset();
         listenL = listenR = 0.0;
+        auditionMix = 0.0; for (auto& x : auditionHp) x.reset(); for (auto& x : auditionLp) x.reset();
         for (auto& ch : lowCut) for (auto& f : ch) f.reset();
         for (auto& ch : eq) for (auto& f : ch) f.reset();
         for (auto& ch : matchEq) for (auto& f : ch) f.reset();
@@ -286,6 +293,7 @@ public:
         params = p;
         params.orderCount = std::clamp (params.orderCount, 0, (int) kMaxSlots);
         previewTarget = p.previewGainDb == 0.0 ? 1.0 : dbToGain (std::clamp (p.previewGainDb, -40.0, 20.0));
+        setupAudition();
         if (second)
         {
             ChainParams q = copy2 != nullptr ? *copy2 : ChainParams();
@@ -1169,6 +1177,19 @@ private:
         }
         if (previewGain != 1.0) { l *= previewGain; r *= previewGain; }
 
+        // Band audition: a 20 ms linear fade that ends exactly on 0 or 1, skipped
+        // entirely when off (bit-exact).
+        if (auditionMix != auditionTarget)
+            auditionMix = auditionTarget > auditionMix ? std::min (auditionTarget, auditionMix + auditionStep)
+                                                       : std::max (auditionTarget, auditionMix - auditionStep);
+        if (auditionMix > 0.0)
+        {
+            double al = l, ar = r;
+            if (auditionUseHp) { al = auditionHp[0].process (al); ar = auditionHp[1].process (ar); }
+            if (auditionUseLp) { al = auditionLp[0].process (al); ar = auditionLp[1].process (ar); }
+            l = mix (l, al, auditionMix); r = mix (r, ar, auditionMix);
+        }
+
         // Dither
         l = dither.process (l, 0); r = dither.process (r, 1);
     }
@@ -1312,6 +1333,31 @@ private:
     }
     double cachedCeilDb = 1000.0, cachedCeil = 1.0;
     double previewGain = 1.0, previewTarget = 1.0, previewCoef = 0.999;
+
+    std::array<Svf, 2> auditionHp, auditionLp;
+    bool auditionUseHp = false, auditionUseLp = false;
+    double auditionMix = 0.0, auditionTarget = 0.0, auditionStep = 1.0 / 960.0;
+
+    void setupAudition() noexcept
+    {
+        const double f = params.auditionHz;
+        auditionTarget = f > 0.0 ? 1.0 : 0.0;
+        if (f <= 0.0) return; // keep the last filters for the fade-out
+        if (auditionMix == 0.0) { for (auto& x : auditionHp) x.reset(); for (auto& x : auditionLp) x.reset(); }
+        const double nyq = 0.45 * fs;
+        auditionUseHp = params.auditionKind != 1;
+        auditionUseLp = params.auditionKind != 2;
+        double lo = f, hi = f;
+        if (params.auditionKind == 0)
+        {
+            // A bell's bandwidth in octaves from its Q, kept between half an octave and 3 octaves.
+            const double q = std::max (0.1, params.auditionQ);
+            const double bw = std::clamp (2.0 * std::asinh (1.0 / (2.0 * q)) / std::log (2.0), 0.5, 3.0);
+            lo = f * std::pow (2.0, -0.5 * bw); hi = f * std::pow (2.0, 0.5 * bw);
+        }
+        for (auto& x : auditionHp) x.setup (Svf::Type::highpass, std::clamp (lo, 10.0, nyq), 0.7071, 0.0, fs);
+        for (auto& x : auditionLp) x.setup (Svf::Type::lowpass, std::clamp (hi, 20.0, nyq), 0.7071, 0.0, fs);
+    }
     ChainMeters meters;
 };
 } // namespace mb

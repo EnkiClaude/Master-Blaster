@@ -62,6 +62,9 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
         previewGainDb.store ((float) params.previewGainDb, std::memory_order_relaxed);
     }
     params.listen = listenSlot.load (std::memory_order_relaxed);
+    params.auditionHz = auditionHz.load (std::memory_order_relaxed);
+    params.auditionQ = auditionQ.load (std::memory_order_relaxed);
+    params.auditionKind = auditionKind.load (std::memory_order_relaxed);
     chain.setParams (params, &params2);
     if (chain.applyLookaheadIfChanged()) setLatencySamples (chain.getLatencySamples());
 

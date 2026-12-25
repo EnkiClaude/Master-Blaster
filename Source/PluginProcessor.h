@@ -102,6 +102,9 @@ public:
 
     // ---- Listen: hear only what one effect (chain slot) changes; -1 = off ----
     std::atomic<int> listenSlot { -1 };
+    // Band audition while Alt-dragging an EQ frequency knob (monitoring only; 0 Hz = off).
+    std::atomic<float> auditionHz { 0.0f }, auditionQ { 0.7071f };
+    std::atomic<int> auditionKind { 0 };
 
     // ---- Loudness report ----------------------------------------------------
     juce::String loudnessReport() const;

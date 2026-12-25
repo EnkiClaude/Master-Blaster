@@ -29,6 +29,8 @@ public:
     void resized() override;
 
 private:
+    juce::String id;
+    bool auditioning = false;
     juce::Slider slider;
     juce::Label label;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att;
@@ -236,6 +238,7 @@ public:
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
     mbgui::Analyzer& getAnalyzer() { return analyzer; }
+    MasterBlasterProcessor& getProcessor() { return proc; }
 
 private:
     void timerCallback() override;

@@ -78,6 +78,10 @@ void LookAndFeel::drawToggleButton (Graphics& g, ToggleButton& b, bool highlight
 }
 
 //==============================================================================
+// Band audition for an Alt-dragged frequency knob (defined after the editor). Returns false
+// when the knob is not one that can be auditioned.
+static bool knobAudition (Component& knob, const String& paramId, double value, bool active);
+
 Knob::Knob (mbp::APVTS& s, const String& paramId, const String& text)
 {
     slider.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
@@ -85,13 +89,27 @@ Knob::Knob (mbp::APVTS& s, const String& paramId, const String& text)
     slider.setRotaryParameters (MathConstants<float>::pi * 1.25f, MathConstants<float>::pi * 2.75f, true);
     slider.setDoubleClickReturnValue (true, (double) s.getParameterRange (paramId).convertFrom0to1 (s.getParameter (paramId)->getDefaultValue()));
     const auto tip = mbp::tooltipFor (paramId);
-    slider.setTooltip (tip + (tip.isEmpty() ? "" : "\n") + "Double-click: reset. Click the value to type one.");
+    const auto base = paramId.endsWith ("_2") ? paramId.dropLastCharacters (2) : paramId;
+    const bool canAudition = StringArray { "lowShelfHz", "lowMidHz", "highMidHz", "highShelfHz", "dyn0Hz", "dyn1Hz" }.contains (base);
+    slider.setTooltip (tip + (tip.isEmpty() ? "" : "\n") + "Double-click: reset. Click the value to type one."
+                       + (canAudition ? "\nHold Alt (Option on Mac) while dragging to hear only this band." : ""));
     addAndMakeVisible (slider);
     label.setText (text, dontSendNotification);
     label.setJustificationType (Justification::centred);
     label.setInterceptsMouseClicks (false, false);
     addAndMakeVisible (label);
     att = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (s, paramId, slider);
+    id = paramId;
+    slider.onDragStart = [this]
+    {
+        auditioning = ModifierKeys::currentModifiers.isAltDown() && knobAudition (*this, id, slider.getValue(), true);
+    };
+    slider.onValueChange = [this] { if (auditioning) knobAudition (*this, id, slider.getValue(), true); };
+    slider.onDragEnd = [this]
+    {
+        if (auditioning) knobAudition (*this, id, slider.getValue(), false);
+        auditioning = false;
+    };
 }
 
 void Knob::resized()
@@ -1351,6 +1369,36 @@ void MeterPanel::resized()
 }
 } // namespace mbgui
 
+namespace mbgui
+{
+static bool knobAudition (Component& knob, const String& paramId, double value, bool active)
+{
+    auto* ed = knob.findParentComponentOfClass<MasterBlasterEditor>();
+    if (ed == nullptr) return false;
+    auto& proc = ed->getProcessor();
+    const bool second = paramId.endsWith ("_2");
+    const auto base = second ? paramId.dropLastCharacters (2) : paramId;
+    struct Band { const char* hz; const char* q; int kind; };
+    static const Band bands[] = {
+        { "lowShelfHz", nullptr, 1 }, { "lowMidHz", "lowMidQ", 0 }, { "highMidHz", "highMidQ", 0 },
+        { "highShelfHz", nullptr, 2 }, { "dyn0Hz", "dyn0Q", 0 }, { "dyn1Hz", "dyn1Q", 0 },
+    };
+    for (const auto& b : bands)
+    {
+        if (base != b.hz) continue;
+        if (! active) { proc.auditionHz.store (0.0f); return true; }
+        float q = 0.7071f;
+        if (b.q != nullptr)
+            if (auto* v = proc.state.getRawParameterValue (String (b.q) + (second ? "_2" : ""))) q = v->load();
+        proc.auditionQ.store (q);
+        proc.auditionKind.store (b.kind);
+        proc.auditionHz.store ((float) value);
+        return true;
+    }
+    return false;
+}
+} // namespace mbgui
+
 //==============================================================================
 MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     : AudioProcessorEditor (p), proc (p),
@@ -1549,6 +1597,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
 MasterBlasterEditor::~MasterBlasterEditor()
 {
     removeMouseListener (this);
+    proc.auditionHz.store (0.0f); // a band audition must not outlive the window
     setLookAndFeel (nullptr);
 }
 

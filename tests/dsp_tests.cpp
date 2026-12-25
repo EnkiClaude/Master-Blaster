@@ -1701,6 +1701,46 @@ static void testLowCutSlope()
     check (gd12 < gd24 - 3.0, "12 dB/oct: at least 3 ms less bass group delay at 40-45 Hz (ms, 24 vs 12)", gd24 - gd12);
 }
 
+// Band audition (Alt-drag a frequency knob): monitoring-only band-pass.
+static void testBandAudition()
+{
+    const double fs = 48000.0;
+    auto level = [&] (double f, double hz, int kind, double* meterLufs = nullptr)
+    {
+        auto p = allOff(); p.auditionHz = hz; p.auditionQ = 1.0; p.auditionKind = kind;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs * 2;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.25 * std::sin (2 * kPi * f / fs * i); }, n, L, R);
+        double e = 0;
+        for (int i = n / 2; i < n; ++i) e += L[(size_t) i] * L[(size_t) i];
+        if (meterLufs) *meterLufs = c.getMeters().shortTerm;
+        return gainToDb (std::sqrt (e / (n / 2)) / (0.25 / std::sqrt (2.0)));
+    };
+    double mOn, mOff;
+    const double inBand = level (1000.0, 1000.0, 0, &mOn);
+    const double far = level (8000.0, 1000.0, 0);
+    level (1000.0, 0.0, 0, &mOff);
+    check (inBand > -2.0 && far < -24.0, "audition bell at 1 kHz: passes 1 kHz, 8 kHz at least 24 dB down (dB)", far);
+    check (std::abs (mOn - mOff) < 1e-9, "audition is monitoring only: meters unchanged", mOn - mOff);
+    check (level (60.0, 200.0, 1) > -1.0 && level (2000.0, 200.0, 1) < -18.0, "audition low shelf: hears below the corner", 0);
+    check (level (9000.0, 3000.0, 2) > -1.0 && level (300.0, 3000.0, 2) < -18.0, "audition high shelf: hears above the corner", 0);
+    // Off is bit-exact: no audition vs a run whose audition was switched on and off again long ago.
+    auto p = allOff(); p.limOn = true; p.limGainDb = 4.0;
+    MasterChain a, b; a.setParams (p); a.prepare (fs); b.setParams (p); b.prepare (fs);
+    std::vector<double> La, Ra, Lb, Rb;
+    runChain (a, [&] (int i, double& l, double& r) { l = 0.5 * std::sin (0.01 * i); r = 0.4 * std::sin (0.013 * i); }, 5120, La, Ra);
+    p.auditionHz = 500.0; b.setParams (p);
+    runChain (b, [&] (int i, double& l, double& r) { l = 0.5 * std::sin (0.01 * i); r = 0.4 * std::sin (0.013 * i); }, 2560, Lb, Rb);
+    p.auditionHz = 0.0; b.setParams (p);
+    std::vector<double> Lb2, Rb2;
+    runChain (b, [&] (int i, double& l, double& r) { l = 0.5 * std::sin (0.01 * (i + 2560)); r = 0.4 * std::sin (0.013 * (i + 2560)); }, 2560, Lb2, Rb2);
+    // After the 20 ms fade-out (well within 2560 samples) the output equals the never-auditioned run.
+    double diff = 0.0;
+    for (int i = 2000; i < 2560; ++i) diff = std::max (diff, std::abs (Lb2[(size_t) i] - La[(size_t) (i + 2560)]));
+    check (diff == 0.0, "audition off again: output bit-exact after the fade", diff);
+}
+
 int main()
 {
     testHalfband();
@@ -1731,6 +1771,7 @@ int main()
     testGenreTargets();
     testPsychoDither();
     testLowCutSlope();
+    testBandAudition();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }
