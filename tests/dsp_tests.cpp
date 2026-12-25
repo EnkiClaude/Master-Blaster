@@ -1784,6 +1784,64 @@ static void testEqAutomationProducts()
     check (dbc < -75.0, "EQ gain automation: stepping products below -75 dBc", dbc);
 }
 
+// Dynamic EQ shelves and a detector at another frequency.
+static void testDynShelvesAndDetect()
+{
+    const double fs = 48000.0;
+    // 1. The shelf shape with a fixed gain of 0.5 (-6 dB): monotonic from unity to -6 dB, no bump.
+    for (int shape : { (int) DynamicBand::lowShelf, (int) DynamicBand::highShelf })
+    {
+        double prev = shape == DynamicBand::lowShelf ? -100.0 : 100.0, lo = 1e9, hi = -1e9;
+        bool mono = true;
+        // Exact response from the impulse response: y = x + (0.5 - 1) * part(x) is linear.
+        std::vector<double> h (16384);
+        {
+            DynamicBand d; d.setup (500.0, 1.0, fs, shape);
+            for (size_t i = 0; i < h.size(); ++i) { const double x = i == 0 ? 1.0 : 0.0; h[i] = x - 0.5 * d.part (0, x); }
+        }
+        for (double f = 20.0; f < 20000.0; f *= 1.12)
+        {
+            std::complex<double> H = 0.0;
+            for (size_t i = 0; i < h.size(); ++i) H += h[i] * std::polar (1.0, -2 * kPi * f / fs * (double) i);
+            const double db = gainToDb (std::abs (H));
+            mono = mono && (shape == DynamicBand::lowShelf ? db >= prev - 1e-3 : db <= prev + 1e-3);
+            prev = db; lo = std::min (lo, db); hi = std::max (hi, db);
+        }
+        check (mono && hi < 0.01 && lo > -6.03, shape == DynamicBand::lowShelf ? "dynamic low shelf: monotonic 0 to -6 dB, no bump" : "dynamic high shelf: monotonic 0 to -6 dB, no bump", lo);
+    }
+    // 2. In the chain: a dynamic low shelf cuts a loud 50 Hz tone by the range, leaves a loud 5 kHz tone alone.
+    auto toneGain = [&] (ChainParams p, double fLoud, double aLoud, double fMeas, double aMeas)
+    {
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs * 2;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = aLoud * std::sin (2 * kPi * fLoud / fs * i) + aMeas * std::sin (2 * kPi * fMeas / fs * i); }, n, L, R);
+        const int lat = c.getLatencySamples();
+        double re = 0, im = 0;
+        for (int i = n / 2; i < n; ++i)
+        {
+            const double ph = 2 * kPi * fMeas / fs * (i - lat);
+            re += L[(size_t) i] * std::sin (ph); im += L[(size_t) i] * std::cos (ph);
+        }
+        return gainToDb (2.0 * std::hypot (re, im) / (n / 2) / aMeas);
+    };
+    auto p = allOff(); p.dynOn = true; p.dynShape = { DynamicBand::lowShelf, DynamicBand::bell };
+    p.dynHz = { 400.0, 3000.0 }; p.dynThreshDb = { -30.0, 0.0 }; p.dynRangeDb = { -6.0, 0.0 };
+    // A first-order shelf is gentle: a decade below its 400 Hz corner it reaches -5.9 of the -6 dB.
+    const double bass = toneGain (p, 40.0, 0.0, 40.0, 0.5);
+    const double treble = toneGain (p, 5000.0, 0.0, 5000.0, 0.5);
+    check (bass < -5.7 && bass > -6.05 && std::abs (treble) < 0.3, "dynamic low shelf: loud 40 Hz cut by the range, 5 kHz untouched (dB)", bass);
+    // 3. Detect -3 oct: a 1 kHz bell listens at 125 Hz, so a quiet 1 kHz tone is cut only while 125 Hz is loud.
+    auto q = allOff(); q.dynOn = true; q.dynHz = { 1000.0, 3000.0 }; q.dynQ = { 1.5, 2.0 };
+    q.dynThreshDb = { -20.0, 0.0 }; q.dynRangeDb = { -6.0, 0.0 }; // 125 Hz leaks into the 1 kHz band at about -27 dB
+    const double plain = toneGain (q, 125.0, 0.5, 1000.0, 0.01);
+    q.dynDetectOct = { -3.0, 0.0 };
+    const double keyed = toneGain (q, 125.0, 0.5, 1000.0, 0.01);
+    const double keyedQuiet = toneGain (q, 125.0, 0.0, 1000.0, 0.01);
+    check (std::abs (plain) < 0.5 && keyed < -5.0 && std::abs (keyedQuiet) < 0.5,
+           "Detect -3 oct: 1 kHz cut only while 125 Hz is loud (dB)", keyed);
+}
+
 int main()
 {
     testHalfband();
@@ -1816,6 +1874,7 @@ int main()
     testLowCutSlope();
     testBandAudition();
     testEqAutomationProducts();
+    testDynShelvesAndDetect();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

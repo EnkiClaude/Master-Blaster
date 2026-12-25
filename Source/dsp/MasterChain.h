@@ -85,6 +85,8 @@ struct ChainParams
     double dynAttackMs = 5.0, dynReleaseMs = 120.0;
     std::array<int, 2> dynMode { 0, 0 };          // per band: 0 stereo, 1 mid only, 2 side only
     std::array<bool, 2> dynBelow { false, false }; // per band: false = cut above threshold, true = boost below (by |range|)
+    std::array<int, 2> dynShape { 0, 0 };          // per band: DynamicBand::Shape (bell, low shelf, high shelf)
+    std::array<double, 2> dynDetectOct { 0.0, 0.0 }; // per band: detector frequency offset in octaves (0 = the band itself)
 
     bool compOn = true;
     double compThreshDb = -18.0, compRatio = 2.0, compAttackMs = 30.0, compReleaseMs = 250.0;
@@ -263,6 +265,8 @@ public:
         for (auto& set : bandComp) for (auto& c : set) c.reset();
         for (auto& b : dynBand) b.reset();
         for (auto& b : dynBandMS) b.reset();
+        for (auto& b : dynSc) b.reset();
+        for (auto& b : dynScMS) b.reset();
         for (auto& set : dynComp) for (auto& c : set) c.reset();
         glue.reset();
         for (auto& f : scHpf) f.reset();
@@ -537,8 +541,13 @@ private:
         for (auto& ch : msAp) { ch[0].setup (xl, fs); ch[1].setup (xh, fs); }
         for (int b = 0; b < 2; ++b)
         {
-            dynBand[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs);
-            dynBandMS[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs);
+            const int shape = std::clamp (params.dynShape[(size_t) b], 0, 2);
+            dynBand[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs, shape);
+            dynBandMS[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs, shape);
+            // Separate detector: the same shape at an offset frequency (only used when the offset is not 0).
+            const double scHz = std::exp (v (kDyn0Hz + b)) * std::exp2 (std::clamp (params.dynDetectOct[(size_t) b], -3.0, 3.0));
+            dynSc[(size_t) b].setup (scHz, v (kDyn0Q + b), fs, shape);
+            dynScMS[(size_t) b].setup (scHz, v (kDyn0Q + b), fs, shape);
         }
         for (auto& f : scHpf) f.setup (Svf::Type::highpass, std::max (10.0, params.compScHpfHz), 0.7071, 0.0, fs);
     }
@@ -593,14 +602,14 @@ private:
                                                          for (auto& c : bandComp[1]) c.reset(); });
         upd (act.mbS, mbOn && live (kMbSide), [this] { for (auto& f : xo[3]) f.reset(); xoAp[3].reset(); for (auto& a : msAp[0]) a.reset();
                                                           for (auto& c : bandComp[2]) c.reset(); });
-        upd (act.dyn, live (kWetDyn), [this] { for (auto& b : dynBand) b.reset(); for (auto& c : dynComp) c[0].reset(); });
+        upd (act.dyn, live (kWetDyn), [this] { for (auto& b : dynBand) b.reset(); for (auto& b : dynSc) b.reset(); for (auto& c : dynComp) c[0].reset(); });
         for (size_t b = 0; b < 2; ++b)
         {
             // Each band's Stereo / Mid / Side path runs only while its weight is non-zero.
-            upd (act.dynM[b][0], act.dyn && live (kDynMode0 + 3 * (int) b), [this, b] { dynBand[b].reset(); dynComp[b][0].reset(); });
+            upd (act.dynM[b][0], act.dyn && live (kDynMode0 + 3 * (int) b), [this, b] { dynBand[b].reset(); dynSc[b].reset(); dynComp[b][0].reset(); });
             for (int ms = 1; ms < 3; ++ms)
                 upd (act.dynM[b][(size_t) ms], act.dyn && live (kDynMode0 + 3 * (int) b + ms),
-                     [this, b, ms] { dynBandMS[b].resetChannel (ms - 1); dynComp[b][(size_t) ms].reset(); });
+                     [this, b, ms] { dynBandMS[b].resetChannel (ms - 1); dynScMS[b].resetChannel (ms - 1); dynComp[b][(size_t) ms].reset(); });
         }
         upd (act.glue, live (kWetComp), [this] { glue.reset(); for (auto& f : scHpf) f.reset(); autoMakeupDb = 0.0; });
         upd (act.sat, live (kWetSat), [this] { for (auto& o : os) o.reset(); for (auto& d : dc) d.reset(); });
@@ -873,11 +882,14 @@ private:
             for (size_t b = 0; b < 2; ++b)
             {
                 const auto& on = act.dynM[b];
+                const bool sc = params.dynDetectOct[b] != 0.0;
                 if (on[0] && ! on[1] && ! on[2])
                 {
                     // Stereo (the default): both channels, linked detector.
-                    const double bpl = dynBand[b].bandpass (0, dl), bpr = dynBand[b].bandpass (1, dr);
-                    const double g = dynGain (b, 0, std::max (std::abs (bpl), std::abs (bpr)));
+                    const double bpl = dynBand[b].part (0, dl), bpr = dynBand[b].part (1, dr);
+                    const double det = sc ? std::max (std::abs (dynSc[b].part (0, dl)), std::abs (dynSc[b].part (1, dr)))
+                                          : std::max (std::abs (bpl), std::abs (bpr));
+                    const double g = dynGain (b, 0, det);
                     dl += (g - 1.0) * bpl;
                     dr += (g - 1.0) * bpr;
                     continue;
@@ -888,23 +900,27 @@ private:
                 if (on[0])
                 {
                     const double w = v (kDynMode0 + 3 * (int) b);
-                    const double bpl = dynBand[b].bandpass (0, dl), bpr = dynBand[b].bandpass (1, dr);
-                    const double g = dynGain (b, 0, std::max (std::abs (bpl), std::abs (bpr)));
+                    const double bpl = dynBand[b].part (0, dl), bpr = dynBand[b].part (1, dr);
+                    const double det = sc ? std::max (std::abs (dynSc[b].part (0, dl)), std::abs (dynSc[b].part (1, dr)))
+                                          : std::max (std::abs (bpl), std::abs (bpr));
+                    const double g = dynGain (b, 0, det);
                     ol += w * (dl + (g - 1.0) * bpl); orr += w * (dr + (g - 1.0) * bpr); used += w;
                 }
                 const double m = 0.5 * (dl + dr), sd = 0.5 * (dl - dr);
                 if (on[1])
                 {
                     const double w = v (kDynMode0 + 3 * (int) b + 1);
-                    const double bp = dynBandMS[b].bandpass (0, m);
-                    const double m2 = m + (dynGain (b, 1, std::abs (bp)) - 1.0) * bp;
+                    const double bp = dynBandMS[b].part (0, m);
+                    const double det = sc ? std::abs (dynScMS[b].part (0, m)) : std::abs (bp);
+                    const double m2 = m + (dynGain (b, 1, det) - 1.0) * bp;
                     ol += w * (m2 + sd); orr += w * (m2 - sd); used += w;
                 }
                 if (on[2])
                 {
                     const double w = v (kDynMode0 + 3 * (int) b + 2);
-                    const double bp = dynBandMS[b].bandpass (1, sd);
-                    const double s2 = sd + (dynGain (b, 2, std::abs (bp)) - 1.0) * bp;
+                    const double bp = dynBandMS[b].part (1, sd);
+                    const double det = sc ? std::abs (dynScMS[b].part (1, sd)) : std::abs (bp);
+                    const double s2 = sd + (dynGain (b, 2, det) - 1.0) * bp;
                     ol += w * (m + s2); orr += w * (m - s2); used += w;
                 }
                 dl = ol + (1.0 - used) * dl; dr = orr + (1.0 - used) * dr;
@@ -1271,6 +1287,7 @@ private:
     std::array<std::array<Compressor, 3>, 3> bandComp;     // [stereo, mid, side][band]
     std::array<DynamicBand, 2> dynBand;
     std::array<DynamicBand, 2> dynBandMS;                  // the same bands on M (channel 0) and S (channel 1)
+    std::array<DynamicBand, 2> dynSc, dynScMS;             // detector filters when a band listens at another frequency
     std::array<std::array<Compressor, 3>, 2> dynComp;      // [band][stereo, mid, side]
     std::array<double, 2> dynFloor { 0.5, 0.5 };
     Compressor glue;
