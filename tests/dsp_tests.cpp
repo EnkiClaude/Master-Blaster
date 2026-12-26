@@ -4,6 +4,7 @@
 #include "../Source/dsp/Streaming.h"
 #include "../Source/dsp/MultibandLimiter.h"
 #include "../Source/dsp/Variations.h"
+#include "../Source/dsp/ReferencePlayer.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -2001,6 +2002,83 @@ static void testLowEndMeter()
            "low-end meter: genre windows (heavy low end fine for club, too much for acoustic)", 0);
 }
 
+// Reference playback: bit-exact when off, loudness-matched and click-free when on, follows the song position,
+// resamples, and frees replaced tracks only after the audio thread is done with them.
+static void testReferencePlayer()
+{
+    const double fs = 48000.0;
+    auto makeSine = [] (double sr, double f, double amp, double secs)
+    {
+        auto t = std::make_unique<ReferenceTrack>();
+        t->sampleRate = sr;
+        const size_t n = (size_t) (sr * secs);
+        t->l.resize (n); t->r.resize (n);
+        for (size_t i = 0; i < n; ++i) t->l[i] = t->r[i] = (float) (amp * std::sin (2 * kPi * f / sr * (double) i));
+        t->measureLoudness();
+        return t;
+    };
+    auto ref = makeSine (fs, 1000.0, 0.25, 4.0);
+    // 1. Off: untouched.
+    {
+        ReferencePlayer p; p.prepare (fs);
+        std::vector<double> L (512, 0.3), R (512, -0.2);
+        p.process (L.data(), R.data(), 512, ref.get(), 0.0, -1, false);
+        bool same = true;
+        for (int i = 0; i < 512; ++i) same = same && L[(size_t) i] == 0.3 && R[(size_t) i] == -0.2;
+        check (same, "reference player off: output untouched (bit-exact)", 0);
+    }
+    // 2. On: after the fade, only the reference is heard, scaled by the loudness-match gain; the switch has no click.
+    {
+        ReferencePlayer p; p.prepare (fs); p.setActive (true);
+        const double gainDb = -6.0;
+        const int n = 256 * 188; // whole 256-sample blocks (~1 s)
+        std::vector<double> L ((size_t) n), R ((size_t) n);
+        for (int i = 0; i < n; ++i) L[(size_t) i] = R[(size_t) i] = 0.5 * std::sin (2 * kPi * 300.0 / fs * i);
+        double maxStep = 0.0;
+        for (int b = 0; b < n; b += 256) p.process (L.data() + b, R.data() + b, 256, ref.get(), gainDb, -1, false);
+        for (int i = 1; i < (int) (0.03 * fs); ++i) maxStep = std::max (maxStep, std::abs (L[(size_t) i] - L[(size_t) i - 1]));
+        double err = 0.0;
+        const double g = dbToGain (gainDb);
+        for (int i = n / 2; i < n; ++i) err = std::max (err, std::abs (L[(size_t) i] - g * ref->l[(size_t) i % ref->length()]));
+        check (err < 1.0e-6, "reference player on: reference x loudness gain after the fade (max error)", err);
+        // The largest step of a 300 Hz 0.5 sine is 0.0196 and of the 1 kHz reference 0.016; a click would be far bigger.
+        check (maxStep < 0.03, "reference player switch: 20 ms crossfade, no click (largest sample step)", maxStep);
+        p.setActive (false);
+        for (int b = 0; b < (int) (0.05 * fs); b += 256) p.process (L.data(), R.data(), 256, ref.get(), gainDb, -1, false);
+        check (! p.isAudible(), "reference player off again: fully faded out after 20 ms", 0);
+    }
+    // 3. Follows the host position (looping), and plays a 44.1 kHz file at the right pitch in a 48 kHz session.
+    {
+        ReferencePlayer p; p.prepare (fs); p.setActive (true);
+        std::vector<double> L (256), R (256);
+        p.process (L.data(), R.data(), 256, ref.get(), 0.0, (int64_t) (fs * 5.5), true); // 5.5 s into the song, 4 s loop
+        check (std::abs (p.getPositionSeconds (*ref) - (1.5 + 256 / fs)) < 1.0e-9, "reference player follows the song position, looping (s)",
+               p.getPositionSeconds (*ref));
+        auto r44 = makeSine (44100.0, 1000.0, 0.5, 2.0);
+        ReferencePlayer q; q.prepare (fs); q.setActive (true);
+        const int n = 256 * 188; // whole 256-sample blocks (~1 s)
+        std::vector<double> a ((size_t) n, 0.0), b ((size_t) n, 0.0);
+        for (int i = 0; i < n; i += 256) q.process (a.data() + i, b.data() + i, 256, r44.get(), 0.0, -1, false);
+        int crossings = 0;
+        for (int i = n / 2 + 1; i < n; ++i) if (a[(size_t) i - 1] < 0.0 && a[(size_t) i] >= 0.0) ++crossings;
+        check (std::abs (crossings - 500) <= 1, "reference player resamples: a 44.1 kHz 1 kHz tone plays at 1 kHz at 48 kHz (crossings in 0.5 s)", crossings);
+        // A full-scale 1 kHz sine in one channel reads -3.01 LUFS; the same in both channels adds 3 dB.
+        check (std::abs (ref->integratedLufs - gainToDb (0.25)) < 0.3, "reference loudness measured (1 kHz sine on both channels, LUFS)", ref->integratedLufs);
+    }
+    // 4. Hand-off: a replaced track is freed only after the audio thread has finished two blocks.
+    {
+        ReferenceSlot slot;
+        slot.publish (makeSine (fs, 100.0, 0.1, 0.1));
+        slot.publish (makeSine (fs, 200.0, 0.1, 0.1));
+        slot.collectGarbage();
+        const bool keptWhileAudioMayUseIt = slot.pendingFrees() == 1;
+        slot.acquire(); slot.blockDone();
+        slot.acquire(); slot.blockDone();
+        slot.collectGarbage();
+        check (keptWhileAudioMayUseIt && slot.pendingFrees() == 0 && slot.hasTrack(), "reference hand-off: old track freed on the message thread after 2 blocks", 0);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -2038,6 +2116,7 @@ int main()
     testMultibandInChain();
     testVariations();
     testLowEndMeter();
+    testReferencePlayer();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }
