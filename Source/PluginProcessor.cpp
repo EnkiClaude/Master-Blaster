@@ -33,6 +33,7 @@ void MasterBlasterProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     chain.setParams (params, &params2);
     chain.prepare (sampleRate);
     scratch.setSize (2, juce::jmax (512, samplesPerBlock), false, true, false);
+    refPlayer.prepare (sampleRate);
     setLatencySamples (chain.getLatencySamples());
 }
 
@@ -118,6 +119,32 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
             scopeR[(size_t) (sw & (scopeSize - 1))] = (float) oR[i];
         }
         scopeWrite.store (sw, std::memory_order_release);
+    }
+
+    // Reference playback (monitoring only): after the meters, the analyzer and the streaming preview.
+    {
+        const auto* ref = referenceSlot.acquire();
+        refPlayer.setActive (referenceOn.load (std::memory_order_relaxed));
+        double gainDb = 0.0;
+        if (ref != nullptr && ref->integratedLufs > -69.0)
+        {
+            const auto& cm = chain.getMeters();
+            const double master = cm.integrated > -69.0 ? cm.integrated : cm.shortTerm > -69.0 ? cm.shortTerm : ref->integratedLufs;
+            gainDb = master - ref->integratedLufs + params.previewGainDb;
+        }
+        int64_t hostPos = -1;
+        bool playing = false;
+        if (auto* ph = getPlayHead())
+            if (auto info = ph->getPosition())
+            {
+                playing = info->getIsPlaying();
+                if (auto t = info->getTimeInSamples()) hostPos = *t;
+            }
+        auto* L = buffer.getWritePointer (0);
+        auto* R = numCh > 1 ? buffer.getWritePointer (1) : L;
+        refPlayer.process (L, R, n, ref, gainDb, hostPos, playing);
+        referenceAudibleFlag.store (refPlayer.isAudible(), std::memory_order_relaxed);
+        referenceSlot.blockDone();
     }
 
     const auto& m = chain.getMeters();

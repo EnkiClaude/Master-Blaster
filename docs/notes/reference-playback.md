@@ -1,6 +1,6 @@
 # Reference playback: design notes
 
-Status: the DSP and the hand-off (`Source/dsp/ReferencePlayer.h`) and their tests are done. The processor and UI hookup comes next.
+Status: done. The "Hear ref" button is in the Analyzer, next to *Load reference...*; the DSP and the hand-off are in `Source/dsp/ReferencePlayer.h`, with tests in dsp_tests and the host check.
 
 ## Why
 
@@ -35,14 +35,16 @@ audio thread: chain.process (master, meters, streaming preview)
   * When the host is stopped (or reports no position), it free-runs.
 * **Monitoring only.** The player sits after the meters and the streaming preview. Meters, Auto Match and the bypass level match never see it. Like the streaming preview it is never saved, and an orange banner warns while it is on ("REFERENCE ON - turn off before export").
 
-## Still to do
+## Implementation notes
 
-1. **Processor hookup:**
-   * a `ReferenceSlot`, a `ReferencePlayer`, an atomic `referenceOn` (not a parameter, never saved), the host position from the play head, and the match gain;
-   * a timer that calls `collectGarbage()`.
-2. **Analyzer `computeReference`:** keep the decoded audio and publish it. The analysis curve is computed from the same buffer. "Clear" clears the slot.
-3. **UI:**
-   * a "Ref" toggle next to Bypass / Delta (disabled until a reference is loaded);
-   * the banner;
-   * the tooltip, the user guide, and a UI snapshot check.
-4. Host check: reference on and off with real blocks, zero allocations during processing.
+* **Processor.** The player runs after the analyzer and scope feeds, so the Analyzer and vectorscope keep showing the master. It is allocation-free: no containers are touched on the audio thread, and the slot swap is one atomic.
+* **Editor.**
+  * `Analyzer::computeReference` decodes the first 10 minutes once, measures loudness, computes the tonal curve from the same buffer, then publishes the track on the message thread. "Clear" and a failed load clear the slot.
+  * The Analyzer timer frees replaced tracks.
+* **Button.** "Hear ref" toggles `referenceOn` (an atomic, not a parameter) and is disabled until a reference is loaded. The meter panel shows the orange banner while it is on.
+
+## Possible follow-ups
+
+* A loop region (play only the chorus of the reference).
+* A lower memory cap (5 min) if users report memory issues; 10 min of stereo at 48 kHz is about 220 MB.
+* An offset control to line up the reference's chorus with the song's.

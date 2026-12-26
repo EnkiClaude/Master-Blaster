@@ -144,7 +144,7 @@ private:
     std::vector<float> fftData, avgPower;
     std::vector<float> outCurve, refCurve;
     juce::String refName;
-    juce::TextButton loadButton { "Load reference..." }, clearButton { "Clear" }, learnButton { "Learn match" };
+    juce::TextButton loadButton { "Load reference..." }, clearButton { "Clear" }, learnButton { "Learn match" }, hearRefButton { "Hear ref" };
     juce::ToggleButton matchToggle { "Match EQ" };
     juce::Slider matchAmount;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchToggleAtt;

@@ -316,7 +316,13 @@ Analyzer::Analyzer (MasterBlasterProcessor& p) : proc (p)
     loadButton.setTooltip ("Load a reference track (WAV/AIFF/FLAC/MP3...). Its average spectrum is overlaid, loudness-aligned, so you can compare tonal balance.");
     clearButton.setTooltip ("Remove the reference curve.");
     loadButton.onClick = [this] { loadReference(); };
-    clearButton.onClick = [this] { refCurve.clear(); refName.clear(); matchStatus.clear(); repaint(); };
+    clearButton.onClick = [this] { refCurve.clear(); refName.clear(); matchStatus.clear(); proc.clearReference(); repaint(); };
+    addAndMakeVisible (hearRefButton);
+    hearRefButton.setClickingTogglesState (false);
+    hearRefButton.setTooltip ("Hear the reference track instead of your master, at the SAME LOUDNESS, so you compare sound, not volume. "
+                              "While the song plays it follows the song position; click again to return to your master. "
+                              "Monitoring only: never exported if you turn it off first, and never saved.");
+    hearRefButton.onClick = [this] { proc.referenceOn = ! proc.referenceOn.load(); };
 
     addAndMakeVisible (matchToggle);
     addAndMakeVisible (learnButton);
@@ -346,6 +352,8 @@ void Analyzer::resized()
     clearButton.setBounds (top.removeFromRight (60));
     top.removeFromRight (6);
     loadButton.setBounds (top.removeFromRight (140));
+    top.removeFromRight (6);
+    hearRefButton.setBounds (top.removeFromRight (80));
     top.removeFromRight (16);
     learnButton.setBounds (top.removeFromRight (100));
     top.removeFromRight (6);
@@ -384,6 +392,9 @@ std::vector<float> Analyzer::toCurve (const std::vector<float>& power, double sa
 
 void Analyzer::timerCallback()
 {
+    proc.collectReferenceGarbage();
+    hearRefButton.setEnabled (proc.hasReference());
+    hearRefButton.setToggleState (proc.referenceOn.load(), dontSendNotification);
     const double sr = proc.getCurrentSampleRate();
     if (sr <= 0.0) return;
     std::fill (fftData.begin(), fftData.end(), 0.0f);
@@ -607,25 +618,39 @@ void Analyzer::computeReference (File file)
         std::vector<float> power ((size_t) fftSize / 2 + 1, 0.0f);
         double sr = 44100.0;
         bool ok = false;
-        if (reader != nullptr)
+        std::shared_ptr<mb::ReferenceTrack> track;
+        if (reader != nullptr && reader->lengthInSamples > 0)
         {
+            // Decode the first 10 minutes once: the audio is kept for reference playback,
+            // and the tonal analysis below reads the same buffer.
             sr = reader->sampleRate;
+            const int64 total = std::min<int64> (reader->lengthInSamples, (int64) (sr * 600.0));
+            track = std::make_shared<mb::ReferenceTrack>();
+            track->sampleRate = sr;
+            track->name = file.getFileNameWithoutExtension().toStdString();
+            track->l.resize ((size_t) total);
+            track->r.resize ((size_t) total);
+            const int chunk = 1 << 16;
+            AudioBuffer<float> buf (2, chunk);
+            for (int64 pos = 0; pos < total && aliveFlag->load(); pos += chunk)
+            {
+                const int len = (int) std::min<int64> (chunk, total - pos);
+                reader->read (&buf, 0, len, pos, true, reader->numChannels > 1);
+                if (reader->numChannels < 2) buf.copyFrom (1, 0, buf, 0, 0, len);
+                std::copy (buf.getReadPointer (0), buf.getReadPointer (0) + len, track->l.begin() + pos);
+                std::copy (buf.getReadPointer (1), buf.getReadPointer (1) + len, track->r.begin() + pos);
+            }
+            if (aliveFlag->load()) track->measureLoudness();
+
             dsp::FFT f (fftOrder);
             dsp::WindowingFunction<float> w ((size_t) fftSize, dsp::WindowingFunction<float>::hann);
-            AudioBuffer<float> buf ((int) jmax (1u, reader->numChannels), fftSize);
             std::vector<float> data ((size_t) fftSize * 2);
-            const int64 total = std::min<int64> (reader->lengthInSamples, (int64) (sr * 600.0)); // first 10 minutes
             int frames = 0;
             for (int64 pos = 0; pos + fftSize <= total && aliveFlag->load(); pos += fftSize / 2)
             {
-                reader->read (&buf, 0, fftSize, pos, true, true);
                 std::fill (data.begin(), data.end(), 0.0f);
                 for (int i = 0; i < fftSize; ++i)
-                {
-                    float sum = 0.0f;
-                    for (int ch = 0; ch < buf.getNumChannels(); ++ch) sum += buf.getSample (ch, i);
-                    data[(size_t) i] = sum / (float) buf.getNumChannels();
-                }
+                    data[(size_t) i] = 0.5f * (track->l[(size_t) (pos + i)] + track->r[(size_t) (pos + i)]);
                 w.multiplyWithWindowingTable (data.data(), (size_t) fftSize);
                 f.performFrequencyOnlyForwardTransform (data.data(), true);
                 const float norm = 4.0f / (float) (fftSize * fftSize);
@@ -634,10 +659,12 @@ void Analyzer::computeReference (File file)
             }
             if (frames > 0) { for (auto& p : power) p /= (float) frames; ok = true; }
         }
-        MessageManager::callAsync ([safe, power, sr, ok, file]
+        MessageManager::callAsync ([safe, power, sr, ok, file, track]
         {
             if (auto* a = safe.getComponent())
             {
+                if (ok && track != nullptr) a->proc.setReference (std::make_unique<mb::ReferenceTrack> (std::move (*track)));
+                else a->proc.clearReference();
                 if (ok) { a->refCurve = a->toCurve (power, sr); a->refName = file.getFileNameWithoutExtension(); }
                 else { a->refCurve.clear(); a->refName = "could not read " + file.getFileName(); }
                 a->repaint();
@@ -1149,7 +1176,20 @@ void MeterPanel::paint (Graphics& g)
     {
         auto st = area.removeFromTop (58);
         const int pf = proc.preview.load();
-        if (pf != mb::streaming::off)
+        if (proc.referenceOn.load())
+        {
+            // Hearing the reference track instead of the master: hard to miss, like the preview.
+            auto banner = st.removeFromTop (34).toFloat();
+            g.setColour (colours::accent2);
+            g.fillRoundedRectangle (banner, 4.0f);
+            g.setColour (colours::bg);
+            g.setFont (FontOptions (12.0f, Font::bold));
+            g.drawText ("REFERENCE ON - turn off before export", banner.removeFromTop (18.0f), Justification::centred);
+            g.setFont (FontOptions (11.0f));
+            g.drawText (String ("Hearing the reference at your master's loudness") + (pf != mb::streaming::off ? " (with preview)" : ""),
+                        banner, Justification::centred);
+        }
+        else if (pf != mb::streaming::off)
         {
             // Hard to miss: the preview changes the plugin's output, so it must not be left on for an export.
             auto banner = st.removeFromTop (34).toFloat();
@@ -1166,7 +1206,7 @@ void MeterPanel::paint (Graphics& g)
         }
         g.setColour (colours::dim);
         g.setFont (FontOptions (11.0f));
-        g.drawFittedText (status, st, Justification::topLeft, pf != mb::streaming::off ? 2 : 4);
+        g.drawFittedText (status, st, Justification::topLeft, pf != mb::streaming::off || proc.referenceOn.load() ? 2 : 4);
     }
 
     auto bar = [&] (const String& name, float value, float minV, float maxV, bool fromRight, Colour c)

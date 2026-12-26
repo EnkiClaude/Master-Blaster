@@ -89,6 +89,13 @@ Every section has an **ON** button in its top-right corner. Turning a section of
 
 It only changes *tone*, not loudness. Press **Learn match** again later to refine it. Loading a factory preset keeps your learned match.
 
+### Hear ref: compare with your reference by ear
+Once a reference is loaded, click **Hear ref** (next to *Load reference…*) to hear the reference song **instead of** your master, at the **same loudness** as your master. Click again to go back. Switching is smooth (no click), so flick back and forth while the music plays.
+* While your song plays, the reference follows the song position: the same moment of the reference plays each time you switch. Its first 10 minutes are kept.
+* With a streaming **Preview** on, both are heard at that service's level.
+* The meters, Auto Match and the Analyzer keep measuring *your* master.
+* An orange banner says **REFERENCE ON - turn off before export**, because the reference replaces the plugin's output while it's on. It's never saved: reopening a project always starts with it off.
+
 ### Stereo: width and a solid low end
 * **Low Width / Mid Width / High Width:** how wide the lows (below 250 Hz), the mids (250 Hz – 4 kHz) and the highs (above 4 kHz) are. 100% = unchanged, 0% = mono, 200% = twice as wide. Only the sides change, so the mono sound (and your vocal, kick and bass in the centre) is untouched.
   * Want more air and space without a wobbly low end? Try **High Width 120–130%** and leave the others at 100%.

@@ -209,6 +209,37 @@ int main (int argc, char** argv)
         proc.setCurrentProgram (0);
     }
 
+    // Reference playback: the output becomes the (loudness-matched) reference; the meters keep reading the master.
+    {
+        auto t = std::make_unique<mb::ReferenceTrack>();
+        t->sampleRate = 44100.0;
+        t->l.resize (44100 * 3);
+        for (size_t i = 0; i < t->l.size(); ++i) t->l[i] = 0.1f * std::sin (2.0f * 3.14159265f * 1000.0f * (float) i / 44100.0f);
+        t->r = t->l;
+        t->measureLoudness();
+        proc.setReference (std::move (t));
+        feed (100);
+        const float before = proc.meters.shortTerm.load();
+        proc.referenceOn = true;
+        feed (100);
+        // Goertzel at 1 kHz on the last block: nearly all of the output energy should be the reference tone.
+        double s1 = 0, s2 = 0, e = 0;
+        const double c = 2.0 * std::cos (2.0 * 3.14159265358979 * 1000.0 / 48000.0);
+        for (int i = 0; i < 480; ++i) { const double x = buf.getSample (0, i); const double s0 = x + c * s1 - s2; s2 = s1; s1 = s0; e += x * x; }
+        const double tone = (s1 * s1 + s2 * s2 - c * s1 * s2) * 2.0 / 480.0;
+        const float during = proc.meters.shortTerm.load();
+        check (e > 0.0 && tone / e > 0.95, "reference on: the output is the reference track");
+        check (std::abs (during - before) < 2.0f, "reference on: the meters keep measuring the master");
+        check (proc.referenceAudible(), "reference on: player reports audible");
+        proc.referenceOn = false;
+        feed (10);
+        check (! proc.referenceAudible(), "reference off: faded back to the master");
+        proc.clearReference();
+        feed (5);
+        proc.collectReferenceGarbage();
+        check (! proc.hasReference(), "reference cleared");
+    }
+
     juce::MemoryBlock mb;
     proc.getStateInformation (mb);
     MasterBlasterProcessor proc2;

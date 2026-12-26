@@ -3,6 +3,7 @@
 #include "Parameters.h"
 #include "Presets.h"
 #include "dsp/AutoMatch.h"
+#include "dsp/ReferencePlayer.h"
 #include "dsp/Streaming.h"
 
 class MasterBlasterProcessor;
@@ -124,6 +125,16 @@ public:
     std::atomic<int> preview { mb::streaming::off };
     std::atomic<float> previewGainDb { 0.0f }; // the gain currently aimed at (for the display)
 
+    // Reference playback: hear the loaded reference track at the master's loudness (monitoring
+    // only, after the meters and the analyzer; never saved). Message thread: setReference /
+    // clearReference, and collectReferenceGarbage() from a timer.
+    std::atomic<bool> referenceOn { false };
+    void setReference (std::unique_ptr<mb::ReferenceTrack> t) { referenceSlot.publish (std::move (t)); referenceSlot.collectGarbage(); }
+    void clearReference() { referenceOn = false; referenceSlot.clear(); referenceSlot.collectGarbage(); }
+    bool hasReference() const noexcept { return referenceSlot.hasTrack(); }
+    void collectReferenceGarbage() { referenceSlot.collectGarbage(); }
+    bool referenceAudible() const noexcept { return referenceAudibleFlag.load (std::memory_order_relaxed); }
+
     // Loudness history for the graph: one short-term and one momentary value per 100 ms, last 60 s.
     static constexpr int historySize = 600;
     void readHistory (float* shortTerm, float* momentary, int num) const; // oldest first
@@ -187,6 +198,9 @@ private:
     std::vector<float> scopeL = std::vector<float> ((size_t) scopeSize, 0.0f), scopeR = std::vector<float> ((size_t) scopeSize, 0.0f);
     std::atomic<uint32_t> scopeWrite { 0 };
     long long lastLoudnessBlock = 0;
+    mb::ReferenceSlot referenceSlot;
+    mb::ReferencePlayer refPlayer;
+    std::atomic<bool> referenceAudibleFlag { false };
     double previewHeldDb = 0.0; // last preview gain from a valid measurement (kept across a meter Reset)
     int previewHeldPlatform = 0;
 
