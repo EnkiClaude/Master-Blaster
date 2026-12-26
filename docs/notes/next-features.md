@@ -31,7 +31,11 @@ Scores: impact for a non-technical user (H/M/L), effort (S/M/L).
 2. ~~**#4 Low-end balance meter**~~ (done: the "Low end" meter line).
 3. ~~**#1 Reference playback**~~ (done: the "Hear ref" button).
 4. **#3 Tonal balance target band**: planned in `docs/notes/tonal-balance-band.md`, parked until the owner picks a data source.
-5. **#5 Peak-after-encoding estimate** as the first step towards codec preview.
+5. ~~**#5 Peak-after-encoding estimate**~~: tried and **dropped**.
+   * A steep linear-phase 16 kHz low-pass (an encoder's bandwidth limit) feeding a true-peak detector raised the peak by at most 0.05 dB on 12 limited test masters (4 limiter styles × 0 / 6 / 12 dB drive, kick + noise + hi-hat, −1 dBTP ceiling), and by 0.01 dB on a hard-clipped square-ish tone.
+   * Real encoders are reported to raise loud masters by about 1 dB. That comes mainly from their quantisation noise, which a filter cannot model.
+   * A meter showing "about −1.0 dBTP after encoding" would be falsely reassuring, so none ships. The existing advice stays: −2 dBTP ceiling for masters louder than −14 LUFS, in the Ceiling tooltip, Auto Match's verdict, the meter hint and the report.
+   * A real estimate needs an actual encoder (licensing and size questions; see #5 in the table).
 
 #6–#10 stay on the list for the owner to decide (they change scope, add dependencies, or need ML).
 
