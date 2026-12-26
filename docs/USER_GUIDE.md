@@ -235,7 +235,7 @@ The figures are estimates from each service's published or widely reported setti
   * **C Loud:** 2 dB more Drive, with Multiband limiting (Medium) so the extra loudness ducks less.
   * **D Warm:** light saturation, a touch more low end (+1 dB low shelf) and a touch less top (−1 dB high shelf).
 
-  Gentle and Loud play at different loudness, so judge them on punch and clarity. The **Streaming** list shows that services turn the loud one down anyway.
+  Gentle and Loud play at different loudness, so judge them on punch and clarity. The **Streaming** list shows how much each service would turn each one down.
 * **Undo / Redo:** for every change, including presets and Auto Match.
 * **Save report:** writes a small text file with your song's loudness figures (integrated, maximums, LRA, true peak, PLR), the target and the effects chain. Handy when a label, distributor or mastering client asks for specs. Press **Reset**, play the whole song from the start, then click **Save report**.
 * **Save:** stores your own presets; they appear under *User* in the preset menu.
