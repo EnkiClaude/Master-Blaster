@@ -149,6 +149,8 @@ public:
         std::atomic<float> clip { 0.0f }, loudnessRange { 0.0f }, momentaryMax { -150.0f }, shortTermMax { -150.0f }, measuredSeconds { 0.0f },
                           psr { 0.0f }, psrMin { 0.0f }, crest { 0.0f };
         std::atomic<bool> psrValid { false };
+        std::atomic<float> lowSubDb { 0.0f }, lowUpperDb { 0.0f };
+        std::atomic<bool> lowValid { false };
         std::atomic<float> momentary { -150.0f }, shortTerm { -150.0f }, integrated { -150.0f }, correlation { 1.0f };
     } meters;
 

@@ -1964,6 +1964,43 @@ static void testVariations()
     check (make (satAlready, warm).at ("satDrive") == 9.0f, "variation Warm keeps an existing saturation drive", 0);
 }
 
+// Low-end balance meter: pink noise reads balanced; boosting or cutting the lows changes the verdict.
+static void testLowEndMeter()
+{
+    const double fs = 48000.0;
+    auto measure = [&] (double shelfDb, double& sub, double& upper)
+    {
+        LowEndMeter m; m.prepare (fs);
+        Svf sh; sh.setup (Svf::Type::lowShelf, 100.0, 0.7071, shelfDb, fs);
+        std::mt19937 rng (7); std::normal_distribution<double> nd;
+        double b[7] {};
+        for (int i = 0; i < (int) fs * 10; ++i)
+        {
+            const double w = nd (rng); // Paul Kellet's pink noise filter
+            b[0] = 0.99886 * b[0] + w * 0.0555179; b[1] = 0.99332 * b[1] + w * 0.0750759; b[2] = 0.96900 * b[2] + w * 0.1538520;
+            b[3] = 0.86650 * b[3] + w * 0.3104856; b[4] = 0.55000 * b[4] + w * 0.5329522; b[5] = -0.7616 * b[5] - w * 0.0168980;
+            const double pink = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362) * 0.05;
+            b[6] = w * 0.115926;
+            const double x = sh.process (pink);
+            m.process (x, x);
+        }
+        sub = m.subDb(); upper = m.upperDb();
+        return lowend::evaluate (sub, upper, targets::notSet);
+    };
+    double s0, u0, s1, u1, s2, u2;
+    const auto v0 = measure (0.0, s0, u0), v1 = measure (8.0, s1, u1), v2 = measure (-8.0, s2, u2);
+    std::printf ("       (pink: sub %.1f / upper %.1f dB; +8 dB shelf: %.1f / %.1f; -8 dB shelf: %.1f / %.1f)\n", s0, u0, s1, u1, s2, u2);
+    // Pink noise has equal energy per octave: 1.58 oct of sub and 1.74 oct of upper bass vs 6.6 oct above 200 Hz = about -6 dB each.
+    // The LR4 bands sum to flat amplitude, not flat power (-3 dB power at each crossover), so the narrow 60-200 Hz band reads
+    // about 2 dB low; the verdict windows allow for it.
+    check (std::abs (s0 + 6.2) < 1.5 && std::abs (u0 + 5.8) < 3.0, "low-end meter: pink noise sub / upper bass near -6 dB (sub dB)", s0);
+    check (v0 == lowend::balanced, "low-end meter: pink noise reads balanced", (double) v0);
+    check (v1 == lowend::heavy || v1 == lowend::subHeavy, "low-end meter: +8 dB low shelf reads heavy / sub-heavy", (double) v1);
+    check (v2 == lowend::light || v2 == lowend::littleSub, "low-end meter: -8 dB low shelf reads light / little sub", (double) v2);
+    check (lowend::evaluate (2.0, 2.0, targets::edm) == lowend::balanced && lowend::evaluate (2.0, 2.0, targets::acoustic) == lowend::heavy,
+           "low-end meter: genre windows (heavy low end fine for club, too much for acoustic)", 0);
+}
+
 int main()
 {
     testHalfband();
@@ -2000,6 +2037,7 @@ int main()
     testMultibandLimiter();
     testMultibandInChain();
     testVariations();
+    testLowEndMeter();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

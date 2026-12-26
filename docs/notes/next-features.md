@@ -27,8 +27,8 @@ Scores: impact for a non-technical user (H/M/L), effort (S/M/L).
 
 ## Proposed order
 
-1. **#2 Auto Match starting points** (small, high value, builds on existing code).
-2. **#4 Low-end balance meter** (small).
+1. ~~**#2 Auto Match starting points**~~ (done: the "A-D ideas" button).
+2. ~~**#4 Low-end balance meter**~~ (done: the "Low end" meter line).
 3. **#1 Reference playback** (medium; the most-requested beginner feature).
 4. **#3 Tonal balance target band** (medium; needs care to source the curves).
 5. **#5 Peak-after-encoding estimate** as the first step towards codec preview.

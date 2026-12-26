@@ -19,6 +19,7 @@
 #include "Oversampling.h"
 #include "Dynamics.h"
 #include "MultibandLimiter.h"
+#include "LowEnd.h"
 #include "Loudness.h"
 #include "MatchEq.h"
 #include <array>
@@ -183,6 +184,9 @@ struct ChainMeters
     // minus RMS (crest factor). psrMin is the lowest PSR since the last reset.
     double psr = 0.0, psrMin = 0.0, crest = 0.0;
     bool psrValid = false;
+    // Low-end balance (dB vs the energy above 200 Hz, ~3 s): sub 20-60 Hz and upper bass 60-200 Hz.
+    double lowSubDb = 0.0, lowUpperDb = 0.0;
+    bool lowValid = false;
     long long loudnessBlocks = 0; // 100 ms sub-blocks measured so far (for the history graph)
 };
 
@@ -219,6 +223,7 @@ public:
         limiter.setLive (currentLive);
         limiter.setLookahead (currentLookahead);
         mbLimiter.prepare (sr, kMaxLookaheadMs);
+        lowEnd.prepare (sr);
         mbLimiter.setLookahead (currentLookahead);
         currentMb = mbWanted();
         loud.prepare (sr);
@@ -288,6 +293,7 @@ public:
         for (auto& k : kw) k.reset();
         limiter.reset();
         mbLimiter.reset();
+        lowEnd.reset();
         dither.reset();
         loud.resetAll();
         outTp[0].reset(); outTp[1].reset();
@@ -395,6 +401,9 @@ public:
         meters.inPeakDb = gainToDb (inPeak);
         meters.outPeakDb = gainToDb (outPeak);
         meters.limGrDb = limiter.getReductionDb();
+        meters.lowValid = lowEnd.valid();
+        meters.lowSubDb = lowEnd.subDb();
+        meters.lowUpperDb = lowEnd.upperDb();
         moduleMeters (meters);
         if (second)
         {
@@ -427,6 +436,7 @@ private:
     bool currentMb = false;
     bool mbWanted() const noexcept { return params.limMbOn && params.limOn && ! params.liveMode; }
     MultibandLimiter mbLimiter;
+    LowEndMeter lowEnd;
     int osLatency() const noexcept { return currentLive ? 0 : satLatency; }
     void applyOsLatency() noexcept
     {
@@ -1155,6 +1165,7 @@ private:
         const double tp = std::max (outTp[0].process (l), outTp[1].process (r));
         meters.truePeakMaxDb = std::max (meters.truePeakMaxDb, gainToDb (tp));
         updatePsr (tp, l, r);
+        lowEnd.process (l, r);
         corrXY = corrXY * corrDecay + l * r;
         corrXX = corrXX * corrDecay + l * l;
         corrYY = corrYY * corrDecay + r * r;

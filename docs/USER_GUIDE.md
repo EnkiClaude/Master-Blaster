@@ -197,6 +197,7 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 | **LRA** | how much the loudness varies through the song | pop/EDM 3–8 LU; acoustic and classical more |
 | **PLR** | how much punch is left (peak minus loudness) | below about 8 dB is very squashed |
 | **PSR** | punch in the loudest moments: peaks against the last 3 s of loudness. "min" is the lowest since Reset (shown orange below 6 dB) | 8–10 dB keeps punch; below 6 dB the loudest part is squashed |
+| **Low end** | the bass balance over the last 3 s: sub (20–60 Hz) and upper bass (60–200 Hz) compared with everything above. *Heavy* can boom on big speakers; *light* sounds thin; *sub-heavy* means much of the bass will vanish on phones and laptops; *little sub* lacks weight on a club or car system. It's a rough guide: trust your ears and references. With a genre set (Targets / genre...), club and hip-hop are allowed more bass, acoustic and speech less | "balanced" on the loudest part |
 | **Gain reduction** | how hard Glue, Clipper and Limiter are working | limiter mostly under 3–4 dB |
 | **Correlation** | stereo safety | positive is good; below 0 means mono problems |
 | **History** | the last 60 s of loudness against your target; the dashed orange line marks the loudest moment since Reset | the line should hover near the target |

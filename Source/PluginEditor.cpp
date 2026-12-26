@@ -1219,6 +1219,24 @@ void MeterPanel::paint (Graphics& g)
         g.setColour (d.psrValid && d.psrMin < 6.0f ? colours::accent2 : colours::text);
         g.drawText (d.psrValid ? String (d.psr, 1) + " dB (min " + String (d.psrMin, 1) + ")" : String ("--"), b, Justification::centredRight);
     }
+    {
+        // Low-end balance over the last ~3 s (sub 20-60 Hz and upper bass 60-200 Hz vs the rest).
+        auto b = area.removeFromTop (20);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawText ("Low end (sub / bass)", b, Justification::centredLeft);
+        String value ("--");
+        bool off = false;
+        if (proc.meters.lowValid.load())
+        {
+            const double sub = proc.meters.lowSubDb.load(), up = proc.meters.lowUpperDb.load();
+            const auto v = mb::lowend::evaluate (sub, up, (int) proc.state.getRawParameterValue ("genre")->load());
+            off = v != mb::lowend::balanced;
+            value = String (mb::lowend::word (v)) + " (" + String (roundToInt (sub)) + " / " + String (roundToInt (up)) + " dB)";
+        }
+        g.setColour (off ? colours::accent2 : colours::text);
+        g.drawText (value, b, Justification::centredRight);
+    }
     if (const int genre = (int) proc.state.getRawParameterValue ("genre")->load(); genre > 0)
     {
         // Genre safe zone: PLR once there is a reading, LRA after 30 s of music.
