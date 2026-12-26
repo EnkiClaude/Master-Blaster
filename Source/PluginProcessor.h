@@ -130,7 +130,10 @@ public:
     // clearReference, and collectReferenceGarbage() from a timer.
     std::atomic<bool> referenceOn { false };
     void setReference (std::unique_ptr<mb::ReferenceTrack> t) { referenceSlot.publish (std::move (t)); referenceSlot.collectGarbage(); }
-    void clearReference() { referenceOn = false; referenceSlot.clear(); referenceSlot.collectGarbage(); }
+    void clearReference() { referenceOn = false; referenceSlot.clear(); referenceSlot.collectGarbage(); referenceCurve.clear(); referenceName.clear(); }
+    // The Analyzer's curve for the loaded reference, kept here (message thread only) so a reopened editor shows it again.
+    std::vector<float> referenceCurve;
+    juce::String referenceName;
     bool hasReference() const noexcept { return referenceSlot.hasTrack(); }
     void collectReferenceGarbage() { referenceSlot.collectGarbage(); }
     bool referenceAudible() const noexcept { return referenceAudibleFlag.load (std::memory_order_relaxed); }

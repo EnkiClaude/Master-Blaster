@@ -306,6 +306,11 @@ int main (int argc, char** argv)
             for (int i = 0; i < 100 && ! mbEd->getAnalyzer().hasReference(); ++i)
                 juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
             check (mbEd->getAnalyzer().hasReference(), "reference track analysed");
+            {
+                // A reopened editor shows the reference that is still loaded in the processor.
+                std::remove_reference_t<decltype (mbEd->getAnalyzer())> reopened (proc);
+                check (proc.hasReference() && reopened.hasReference(), "reference loaded: playable, and restored in a reopened editor");
+            }
 
             // Learn a Match EQ from the (noise-like) output vs. the reference, then make sure
             // a factory preset keeps it.

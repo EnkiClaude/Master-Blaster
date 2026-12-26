@@ -311,6 +311,7 @@ Analyzer::Analyzer (MasterBlasterProcessor& p) : proc (p)
 {
     fftData.assign ((size_t) fftSize * 2, 0.0f);
     avgPower.assign ((size_t) fftSize / 2 + 1, 0.0f);
+    if (proc.hasReference()) { refCurve = proc.referenceCurve; refName = proc.referenceName; } // editor reopened
     addAndMakeVisible (loadButton);
     addAndMakeVisible (clearButton);
     loadButton.setTooltip ("Load a reference track (WAV/AIFF/FLAC/MP3...). Its average spectrum is overlaid, loudness-aligned, so you can compare tonal balance.");
@@ -665,7 +666,11 @@ void Analyzer::computeReference (File file)
             {
                 if (ok && track != nullptr) a->proc.setReference (std::make_unique<mb::ReferenceTrack> (std::move (*track)));
                 else a->proc.clearReference();
-                if (ok) { a->refCurve = a->toCurve (power, sr); a->refName = file.getFileNameWithoutExtension(); }
+                if (ok)
+                {
+                    a->refCurve = a->toCurve (power, sr); a->refName = file.getFileNameWithoutExtension();
+                    a->proc.referenceCurve = a->refCurve; a->proc.referenceName = a->refName;
+                }
                 else { a->refCurve.clear(); a->refName = "could not read " + file.getFileName(); }
                 a->repaint();
             }
