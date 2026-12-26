@@ -969,11 +969,12 @@ MeterPanel::MeterPanel (MasterBlasterProcessor& p) : proc (p), target (p.state, 
             proc.fillStartingPoints();
             status = "A Balanced, B Gentle, C Loud, D Warm: click the letters to compare";
         };
+        Component::SafePointer<MeterPanel> safe (this);
         if (proc.snapshotUsed (1) || proc.snapshotUsed (2) || proc.snapshotUsed (3))
             AlertWindow::showOkCancelBox (MessageBoxIconType::QuestionIcon, "Replace snapshots?",
                                           "This replaces what is stored in snapshots B, C and D. Your current settings stay as they are (in A).",
                                           "Replace", "Cancel", this,
-                                          ModalCallbackFunction::create ([fill, safe = Component::SafePointer<MeterPanel> (this)] (int r)
+                                          ModalCallbackFunction::create ([fill, safe] (int r)
                                           { if (r == 1 && safe != nullptr) fill(); }));
         else fill();
     };
