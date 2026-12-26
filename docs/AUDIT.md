@@ -299,6 +299,26 @@ v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. T
   * On a kick + hi-hat test at Medium, the hi-hat ducks 2.3 dB instead of 9.2 dB, at equal loudness.
   * THD at most 0.005 % (40 Hz, 6 dB GR), 0 allocations, 2.5 ms extra latency only while on.
   * See `docs/notes/multiband-limiting.md`.
+* **A-D ideas (P3).** Fills the four snapshots with Balanced / Gentle / Loud / Warm variations of the current settings. The rules are unit-tested and clamp to parameter ranges. The live settings stay in A; the slot labels are saved.
+* **Low-end balance meter (P3).** Sub (20–60 Hz) and upper bass (60–200 Hz) against the energy above 200 Hz, over about 3 s, with a plain-words verdict and genre windows. It costs 0.09 % of a core at 48 kHz.
+* **Hear ref (P2).**
+  * The loaded reference plays instead of the master, loudness-matched (integrated loudness at load vs the master's), with a 20 ms crossfade.
+  * It follows the host position, and plays at the right pitch at any file rate.
+  * Monitoring only: after the meters and the Analyzer, never saved, with a banner.
+  * A lock-free hand-off: replaced tracks are freed on the message thread after two audio blocks. AddressSanitizer is clean on the tests.
+* **Peak-after-encoding estimate: tried and dropped.** A 16 kHz linear-phase low-pass + true-peak detector raised peaks by at most 0.05 dB on limited test masters, far below the roughly 1 dB real encoders add. The −2 dBTP advice stays. See `docs/notes/next-features.md`.
+* **Review and CPU (refinement pass).**
+  * Reviewed the new code for thread safety (the reference hand-off, snapshot labels and chain order, multiband latency switching): no defects found.
+  * Full chain with every module on (multiband limiting off), v1.8 vs now, both measured on the same machine:
+
+    | Sample rate | v1.8 | Now |
+    |---|---|---|
+    | 44.1 kHz | 11.5 % | 11.9 % |
+    | 48 kHz | 12.5 % | 13.0 % |
+    | 96 kHz | 19.9 % | 20.8 % |
+
+    That is +3–4 %, mostly the 16-sample EQ coefficient steps and the new meters. The CPU row in the table above was measured on a faster machine.
+  * Multiband limiting adds about 1.2 points at 44.1 kHz while on.
 * **CI note.** One Linux pluginval run segfaulted after its last test (at exit). The rerun and 17 local runs (12 under gdb, including with the same seed) all passed, so it is treated as a flake for now.
 
-**Still open:** codec preview, linear-phase / HQ modes, high-sample-rate oversampling reduction, per-band readout for multiband limiting.
+**Still open:** codec preview (needs a real encoder), linear-phase / HQ modes, high-sample-rate oversampling reduction, per-band readout for multiband limiting, and the genre tonal-balance band (waiting on a data source; see `docs/notes/tonal-balance-band.md`).
