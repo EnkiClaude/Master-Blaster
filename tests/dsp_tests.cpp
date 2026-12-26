@@ -3,6 +3,7 @@
 #include "../Source/dsp/AutoMatch.h"
 #include "../Source/dsp/Streaming.h"
 #include "../Source/dsp/MultibandLimiter.h"
+#include "../Source/dsp/Variations.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -1934,6 +1935,35 @@ static void testMultibandInChain()
     check (c.getLatencySamples() == base, "multiband off: latency back to normal", c.getLatencySamples());
 }
 
+// Starting points for A/B/C/D: each variation changes only what it says, inside the parameter ranges.
+static void testVariations()
+{
+    using namespace mb::variations;
+    Values base { { "limGain", 1.0f }, { "limRelease", 800.0f }, { "limTransients", 90.0f }, { "compThresh", -18.0f },
+                  { "limMb", 0.0f }, { "satOn", 0.0f }, { "satDrive", 9.0f }, { "satWarmth", 10.0f }, { "satMix", 50.0f },
+                  { "eqOn", 0.0f }, { "lowShelfDb", 11.5f }, { "highShelfDb", -11.5f }, { "targetLufs", -14.0f } };
+    auto changed = [&] (const Values& v)
+    {
+        int n = 0;
+        for (const auto& [k, x] : v) if (base.count (k) == 0 || base.at (k) != x) ++n;
+        return n;
+    };
+    check (make (base, balanced) == base, "variation Balanced = the current settings", 0);
+    const auto g = make (base, gentle);
+    check (g.at ("limGain") == 0.0f && g.at ("limRelease") == 1000.0f && g.at ("limTransients") == 100.0f && g.at ("compThresh") == -15.0f
+           && changed (g) == 4, "variation Gentle: drive -2 (floor 0), release x1.5 (cap), transients +25 (cap), glue +3 dB", changed (g));
+    const auto l = make (base, loud);
+    check (l.at ("limGain") == 3.0f && l.at ("limMb") == 2.0f && changed (l) == 2, "variation Loud: drive +2 dB, multiband Medium", changed (l));
+    Values strongMb = base; strongMb["limMb"] = 3.0f;
+    check (make (strongMb, loud).at ("limMb") == 3.0f, "variation Loud keeps a stronger multiband setting", 0);
+    const auto w = make (base, warm);
+    check (w.at ("satOn") == 1.0f && w.at ("satDrive") == 3.0f && w.at ("satMix") == 100.0f && w.at ("satWarmth") == 40.0f
+           && w.at ("eqOn") == 1.0f && w.at ("lowShelfDb") == 12.0f && w.at ("highShelfDb") == -12.0f && w.at ("limGain") == 1.0f,
+           "variation Warm: saturation on (3 dB, warmth 40 %), shelves +1 / -1 dB within range, loudness untouched", changed (w));
+    Values satAlready = base; satAlready["satOn"] = 1.0f;
+    check (make (satAlready, warm).at ("satDrive") == 9.0f, "variation Warm keeps an existing saturation drive", 0);
+}
+
 int main()
 {
     testHalfband();
@@ -1969,6 +1999,7 @@ int main()
     testDynShelvesAndDetect();
     testMultibandLimiter();
     testMultibandInChain();
+    testVariations();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

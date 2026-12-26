@@ -957,6 +957,26 @@ MeterPanel::MeterPanel (MasterBlasterProcessor& p) : proc (p), target (p.state, 
         else proc.autoMatch.start();
     };
     resetButton.onClick = [this] { proc.requestLoudnessReset(); status = "Integrated reset"; };
+    addAndMakeVisible (variationsButton);
+    variationsButton.setTooltip ("Fills the A / B / C / D snapshots with four starting points from your current settings: "
+                                 "A Balanced (as now), B Gentle (2 dB less drive, more punch), C Loud (2 dB more drive, multiband limiting), "
+                                 "D Warm (light saturation, a touch more low end, a touch less top). Click the letters to compare by ear. "
+                                 "Best right after Auto Match.");
+    variationsButton.onClick = [this]
+    {
+        auto fill = [this]
+        {
+            proc.fillStartingPoints();
+            status = "A Balanced, B Gentle, C Loud, D Warm: click the letters to compare";
+        };
+        if (proc.snapshotUsed (1) || proc.snapshotUsed (2) || proc.snapshotUsed (3))
+            AlertWindow::showOkCancelBox (MessageBoxIconType::QuestionIcon, "Replace snapshots?",
+                                          "This replaces what is stored in snapshots B, C and D. Your current settings stay as they are (in A).",
+                                          "Replace", "Cancel", this,
+                                          ModalCallbackFunction::create ([fill, safe = Component::SafePointer<MeterPanel> (this)] (int r)
+                                          { if (r == 1 && safe != nullptr) fill(); }));
+        else fill();
+    };
     addAndMakeVisible (targetsButton);
     targetsButton.setTooltip ("Pick a loudness target for a platform, or your genre. A genre sets its typical loudness "
                               "and lets the meters and Auto Match check whether the dynamics are in the usual range.");
@@ -1054,6 +1074,7 @@ void MeterPanel::timerCallback()
     d.corr = m.correlation.load();
     matchButton.setToggleState (proc.autoMatch.isRunning(), dontSendNotification);
     matchButton.setButtonText (proc.autoMatch.isRunning() ? "Stop Auto Match" : "Auto Match");
+    variationsButton.setEnabled (! proc.autoMatch.isRunning());
     if (proc.autoMatch.getStatusSerial() != lastMatchSerial)
     {
         lastMatchSerial = proc.autoMatch.getStatusSerial();
@@ -1358,7 +1379,12 @@ void MeterPanel::resized()
     target.setBounds (row.removeFromLeft (Panel::cellW).withHeight (Panel::cellH));
     row.removeFromLeft (10);
     auto buttons = row.withSizeKeepingCentre (row.getWidth(), 90);
-    matchButton.setBounds (buttons.removeFromTop (26));
+    {
+        auto m = buttons.removeFromTop (26);
+        variationsButton.setBounds (m.removeFromRight (m.getWidth() * 2 / 5));
+        m.removeFromRight (6);
+        matchButton.setBounds (m);
+    }
     buttons.removeFromTop (6);
     auto two = buttons.removeFromTop (26);
     resetButton.setBounds (two.removeFromLeft (two.getWidth() / 2 - 3));
@@ -1643,6 +1669,10 @@ void MasterBlasterEditor::timerCallback()
         const bool active = proc.getActiveSnapshot() == i;
         b.setToggleState (active, dontSendNotification);
         b.setAlpha (active || proc.snapshotUsed (i) ? 1.0f : 0.55f);
+        const auto label = proc.snapshotLabel (i);
+        const String tip = "Snapshot " + b.getButtonText() + (label.isNotEmpty() ? " (" + label + " starting point)" : String())
+                           + ": stores the current settings in the active slot and recalls this one. An empty slot starts as a copy of the current settings.";
+        if (b.getTooltip() != tip) b.setTooltip (tip);
     }
     bypassButton.setToggleState (proc.compare.load() == MasterBlasterProcessor::compareBypass, dontSendNotification);
     deltaButton.setToggleState (proc.compare.load() == MasterBlasterProcessor::compareDelta, dontSendNotification);

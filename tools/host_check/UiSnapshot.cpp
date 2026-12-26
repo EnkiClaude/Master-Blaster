@@ -117,6 +117,29 @@ int main (int argc, char** argv)
         feed (50); // let the audio thread pick it up
     }
 
+    // Starting points: A Balanced (live settings), B Gentle, C Loud, D Warm
+    {
+        proc.setCurrentProgram (0);
+        setValue ("limGain", 5.0f);
+        std::vector<int> noSat;
+        for (int m : MasterBlasterProcessor::defaultChainOrder()) if (m != mb::modSat) noSat.push_back (m);
+        proc.setChainOrder (noSat);
+        proc.fillStartingPoints();
+        check (proc.getActiveSnapshot() == 0 && std::abs (value ("limGain") - 5.0f) < 0.01f, "starting points: A is active and keeps the live settings");
+        proc.selectSnapshot (1);
+        check (std::abs (value ("limGain") - 3.0f) < 0.01f && proc.snapshotLabel (1) == "Gentle", "starting points: B Gentle has 2 dB less drive");
+        proc.selectSnapshot (2);
+        check (std::abs (value ("limGain") - 7.0f) < 0.01f && value ("limMb") > 1.5f, "starting points: C Loud has 2 dB more drive and multiband limiting");
+        proc.selectSnapshot (3);
+        const auto o = proc.getChainOrder();
+        check (value ("satOn") > 0.5f && std::find (o.begin(), o.end(), (int) mb::modSat) != o.end(), "starting points: D Warm puts Saturate back in the chain and turns it on");
+        proc.selectSnapshot (0);
+        check (std::abs (value ("limGain") - 5.0f) < 0.01f && proc.getChainOrder() == noSat, "starting points: back to A restores settings and chain");
+        proc.selectSnapshot (1); // the save/restore check below expects B active
+        proc.setCurrentProgram (0);
+        feed (50);
+    }
+
     // Second copies, Listen, Live mode, loudness report
     {
         setValue ("lowMidDb_2", 4.0f);
@@ -191,6 +214,7 @@ int main (int argc, char** argv)
     MasterBlasterProcessor proc2;
     proc2.setStateInformation (mb.getData(), (int) mb.getSize());
     check (proc2.getActiveSnapshot() == 1 && proc2.snapshotUsed (0), "snapshots survive a state save/restore");
+    check (proc2.snapshotLabel (3) == "Warm", "snapshot labels survive a state save/restore");
     {
         // A new instance uses the Clean limiter; a session saved before v1.7 (no limStyle) keeps Classic.
         MasterBlasterProcessor fresh;

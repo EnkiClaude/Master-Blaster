@@ -30,6 +30,7 @@ This guide is written for musicians, not engineers. You don't need to understand
 3. Play the **loudest part** of your song.
 4. Check the **Target** knob on the right (−14 LUFS is right for Spotify, YouTube and Apple Music) and press **Auto Match**. It listens, sets the limiter's **Drive** to hit the target (usually in 2–4 listening passes of 6 seconds), and finishes with a short verdict, such as "Limiter working gently: clean".
 5. Press **Bypass** to compare with the original at the *same loudness*. If the processed version sounds better, you're done. If not, read on.
+6. Not sure what to change? Press **A-D ideas** (next to Auto Match). It fills the snapshot buttons at the top with four versions to compare by ear: **A** Balanced (as now), **B** Gentle, **C** Loud and **D** Warm. Click the letters while the music plays and keep the one you like.
 
 ---
 
@@ -228,6 +229,13 @@ The figures are estimates from each service's published or widely reported setti
 
 ## 6. Handy extras
 * **A / B / C / D:** four snapshots of all settings. Click a letter to store the current settings there and switch. Great for comparing two ideas.
+* **A-D ideas** (next to Auto Match): fills the four snapshots with starting points made from your current settings. Your settings stay in A; if B, C or D already hold something, it asks first.
+  * **A Balanced:** your settings as they are.
+  * **B Gentle:** 2 dB less Drive, a slower limiter release, more Transients and lighter Glue. Quieter, with more punch.
+  * **C Loud:** 2 dB more Drive, with Multiband limiting (Medium) so the extra loudness ducks less.
+  * **D Warm:** light saturation, a touch more low end (+1 dB low shelf) and a touch less top (−1 dB high shelf).
+
+  Gentle and Loud play at different loudness, so judge them on punch and clarity. The **Streaming** list shows that services turn the loud one down anyway.
 * **Undo / Redo:** for every change, including presets and Auto Match.
 * **Save report:** writes a small text file with your song's loudness figures (integrated, maximums, LRA, true peak, PLR), the target and the effects chain. Handy when a label, distributor or mastering client asks for specs. Press **Reset**, play the whole song from the start, then click **Save report**.
 * **Save:** stores your own presets; they appear under *User* in the preset menu.

@@ -99,6 +99,10 @@ public:
     void selectSnapshot (int slot);
     int getActiveSnapshot() const { return activeSnapshot; }
     bool snapshotUsed (int slot) const { return snapshots[(size_t) slot].isValid(); }
+    // Fills A/B/C/D with Balanced (the current settings) / Gentle / Loud / Warm and makes A active.
+    // The live settings don't change; B, C and D are overwritten (the editor asks first if they're in use).
+    void fillStartingPoints();
+    juce::String snapshotLabel (int slot) const { return snapshotLabels[(size_t) slot]; }
 
     // ---- Listen: hear only what one effect (chain slot) changes; -1 = off ----
     std::atomic<int> listenSlot { -1 };
@@ -172,6 +176,7 @@ private:
 
     int currentProgram = 0;
     std::array<juce::ValueTree, 4> snapshots;
+    std::array<juce::String, 4> snapshotLabels;
     int activeSnapshot = 0;
     std::vector<float> analyzerRing = std::vector<float> ((size_t) analyzerSize, 0.0f);
     std::atomic<uint32_t> analyzerWrite { 0 };

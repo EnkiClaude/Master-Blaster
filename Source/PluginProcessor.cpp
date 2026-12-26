@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "dsp/Variations.h"
 #include "PluginEditor.h"
 
 MasterBlasterProcessor::MasterBlasterProcessor()
@@ -397,10 +398,41 @@ void MasterBlasterProcessor::selectSnapshot (int slot)
     activeSnapshot = slot;
 }
 
+void MasterBlasterProcessor::fillStartingPoints()
+{
+    mb::variations::Values base;
+    for (const auto& [id, v] : currentValues()) base[id.toStdString()] = v;
+    const auto order = getChainOrder();
+    for (int k = 0; k < mb::variations::numKinds; ++k)
+    {
+        std::map<juce::String, float> values;
+        for (const auto& [id, v] : mb::variations::make (base, k)) values[juce::String (id)] = v;
+        auto o = order;
+        if (k == mb::variations::warm)
+        {
+            // Warm needs the EQ and Saturate in the chain: put back any that were removed.
+            auto has = [&o] (int m) { return std::find (o.begin(), o.end(), m) != o.end(); };
+            if (! has (mb::modEq)) o.insert (o.begin(), mb::modEq);
+            if (! has (mb::modSat))
+            {
+                auto clip = std::find (o.begin(), o.end(), (int) mb::modClip);
+                o.insert (clip, mb::modSat);
+            }
+        }
+        auto t = valuesToTree (values);
+        t.setProperty ("__chainOrder", orderToString (o), nullptr);
+        snapshots[(size_t) k] = t;
+        snapshotLabels[(size_t) k] = mb::variations::name (k);
+    }
+    activeSnapshot = 0; // A = Balanced = the live settings
+}
+
 juce::ValueTree MasterBlasterProcessor::snapshotsToTree() const
 {
     juce::ValueTree t ("Snapshots");
     t.setProperty ("active", activeSnapshot, nullptr);
+    for (int i = 0; i < 4; ++i)
+        if (snapshotLabels[(size_t) i].isNotEmpty()) t.setProperty ("label" + juce::String (i), snapshotLabels[(size_t) i], nullptr);
     for (int i = 0; i < 4; ++i)
     {
         // The active slot always holds the live settings.
@@ -413,9 +445,11 @@ juce::ValueTree MasterBlasterProcessor::snapshotsToTree() const
 void MasterBlasterProcessor::snapshotsFromTree (const juce::ValueTree& t)
 {
     for (auto& s : snapshots) s = {};
+    for (auto& l : snapshotLabels) l = {};
     activeSnapshot = 0;
     if (! t.isValid()) return;
     activeSnapshot = juce::jlimit (0, 3, (int) t.getProperty ("active", 0));
+    for (int i = 0; i < 4; ++i) snapshotLabels[(size_t) i] = t.getProperty ("label" + juce::String (i), "").toString();
     for (auto child : t)
     {
         const int slot = child.getProperty ("slot", -1);

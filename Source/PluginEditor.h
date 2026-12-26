@@ -210,7 +210,7 @@ private:
 
     MasterBlasterProcessor& proc;
     Knob target;
-    juce::TextButton matchButton { "Auto Match" }, resetButton { "Reset" }, reportButton { "Save report" }, targetsButton;
+    juce::TextButton matchButton { "Auto Match" }, variationsButton { "A-D ideas" }, resetButton { "Reset" }, reportButton { "Save report" }, targetsButton;
     void showTargetsMenu();
     void updateTargetsButton();
     int shownGenre = -1;
