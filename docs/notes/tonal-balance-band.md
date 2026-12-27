@@ -1,6 +1,6 @@
 # Tonal balance target band: plan
 
-Status: planning only; nothing is built yet. Next-features item #3.
+Status: **built** (source option 2: the owner's own songs, measured inside the plugin). Next-features item #3.
 
 ## Goal
 
@@ -32,7 +32,18 @@ Until one of these is done, **no target numbers are shipped**.
 2. Analyzer drawing (band, legend), the hint line, a UI snapshot check and the user guide.
 3. A note in the guide that the band is a guide drawn from published or measured averages, not a rule.
 
-## Decision needed from the owner
+## As built
+
+* The owner chose option 2. Instead of a script, the measurement is in the plugin: *Targets / genre… → Measure range from my songs…* takes 3 or more audio files. They are measured on a background thread, streaming in 50 %-overlap 8192-point frames (first 10 minutes), with the same spectrum and +3 dB/oct tilt as the Analyzer.
+* `Source/dsp/TonalTargets.h`:
+  * 15 points (31.5 Hz – 16 kHz), third-octave power-averaged and normalised to 0 dB mean over 200 Hz – 2 kHz.
+  * Range = mean ± standard deviation of the songs, with a floor of 1.5 dB (mid), 2 dB (60–120 Hz, 6–10 kHz) or 2.5 dB (extremes), capped at 8 dB.
+  * The verdict names the region (Lows, Low mids, Mids, Presence, Air) whose points lie furthest outside the band, on average; within 0.5 dB counts as inside.
+* Saved per genre as a one-line text file plus the song names, in the user data folder (`Master Blaster/Genre ranges/<genre>.txt`). It's shared by all sessions and never saved with a project or preset. A damaged file is ignored.
+* Tests: `testTonalTargets` (dsp: loudness-independence, Air/Lows verdicts, round trip, damaged file); ui_snapshot measures three generated WAVs end to end (`ui_snapshot ... tonal` renders the band).
+* No target numbers are shipped, so the source rule holds.
+
+## Decision (resolved)
 
 * Which source: (a) let this session reach the paper's host (`joshreiss.github.io`, or the AES e-library if they have access), or (b) measure songs they own with a small tool.
 * Until then this item is parked. The work moves on to the peak-after-encoding estimate (#5) and to refinements.

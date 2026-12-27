@@ -377,7 +377,7 @@ float Analyzer::xForFreq (float f) const
 }
 
 // Averages power into numPoints log-spaced 1/6-octave bands from 20 Hz to 20 kHz (in dB).
-std::vector<float> Analyzer::toCurve (const std::vector<float>& power, double sampleRate) const
+std::vector<float> Analyzer::toCurve (const std::vector<float>& power, double sampleRate)
 {
     std::vector<float> curve ((size_t) numPoints, -150.0f);
     const int bins = (int) power.size();
@@ -416,7 +416,129 @@ void Analyzer::timerCallback()
         avgPower[b] += (pw - avgPower[b]) * a;
     }
     outCurve = toCurve (avgPower, sr);
+
+    // Genre range: reload when the genre changes; refresh the hint about once a second
+    // (the curve is a 2 s average, so faster would only flicker).
+    if (const int g = (int) proc.state.getRawParameterValue ("genre")->load(); g != tonalGenre)
+    {
+        tonalGenre = g;
+        tonal = MasterBlasterProcessor::loadTonalRange (g);
+        tonalTick = 0;
+    }
+    if (--tonalTick <= 0)
+    {
+        tonalTick = 25;
+        tonalHint.clear();
+        mb::tonal::Points pts {};
+        if (tonal.valid() && outCurve[0] > -140.0f && mb::tonal::sample (outCurve, pts))
+            tonalHint = String (mb::targets::profile (tonalGenre).name) + " range: " + mb::tonal::text (mb::tonal::evaluate (pts, tonal));
+    }
     repaint();
+}
+
+bool Analyzer::measureFile (const File& file, const std::atomic<bool>& aliveFlag, std::vector<float>& power, double& sr)
+{
+    AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (file));
+    if (reader == nullptr || reader->lengthInSamples < fftSize || reader->sampleRate <= 0.0) return false;
+    sr = reader->sampleRate;
+    const int64 total = std::min<int64> (reader->lengthInSamples, (int64) (sr * 600.0));
+    const int hop = fftSize / 2;
+    power.assign ((size_t) fftSize / 2 + 1, 0.0f);
+    dsp::FFT f (fftOrder);
+    dsp::WindowingFunction<float> w ((size_t) fftSize, dsp::WindowingFunction<float>::hann);
+    std::vector<float> frame ((size_t) fftSize, 0.0f), data ((size_t) fftSize * 2);
+    AudioBuffer<float> buf (2, fftSize);
+    int frames = 0;
+    // Streams the file in half-frame hops (50 % overlap), so nothing large is held in memory.
+    for (int64 start = 0; start + fftSize <= total && aliveFlag.load(); start += hop)
+    {
+        const int fresh = start == 0 ? fftSize : hop;
+        if (start > 0) std::copy (frame.begin() + hop, frame.end(), frame.begin());
+        reader->read (&buf, 0, fresh, start + fftSize - fresh, true, reader->numChannels > 1);
+        if (reader->numChannels < 2) buf.copyFrom (1, 0, buf, 0, 0, fresh);
+        for (int i = 0; i < fresh; ++i)
+            frame[(size_t) (fftSize - fresh + i)] = 0.5f * (buf.getSample (0, i) + buf.getSample (1, i));
+        std::fill (data.begin(), data.end(), 0.0f);
+        std::copy (frame.begin(), frame.end(), data.begin());
+        w.multiplyWithWindowingTable (data.data(), (size_t) fftSize);
+        f.performFrequencyOnlyForwardTransform (data.data(), true);
+        const float norm = 4.0f / (float) (fftSize * fftSize);
+        for (size_t b = 0; b < power.size(); ++b) power[b] += data[b] * data[b] * norm;
+        ++frames;
+    }
+    if (frames == 0 || ! aliveFlag.load()) return false;
+    for (auto& p : power) p /= (float) frames;
+    return true;
+}
+
+void Analyzer::measureGenreRange (int genre)
+{
+    if (genre <= mb::targets::notSet || genre >= mb::targets::numGenres || tonalBusy) return;
+    chooser = std::make_unique<FileChooser> ("Choose 3 or more finished songs in this genre (hold Ctrl / Cmd to pick several)",
+                                             File(), "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg;*.m4a");
+    chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::canSelectMultipleItems,
+                          [this, genre] (const FileChooser& fc)
+                          {
+                              if (! fc.getResults().isEmpty()) measureGenreRange (genre, fc.getResults());
+                          });
+}
+
+void Analyzer::measureGenreRange (int genre, const Array<File>& songs)
+{
+    if (tonalBusy) return;
+    if (songs.size() < mb::tonal::kMinSongs)
+    {
+        tonalStatus = "Pick at least " + String (mb::tonal::kMinSongs) + " songs: one or two are a reference, not a range.";
+        repaint();
+        return;
+    }
+    tonalBusy = true;
+    tonalStatus = "Measuring songs: 0 of " + String (songs.size()) + "...";
+    repaint();
+    auto aliveFlag = alive;
+    SafePointer<Analyzer> safe (this);
+    Thread::launch ([songs, genre, aliveFlag, safe]
+    {
+        std::vector<mb::tonal::Points> measured;
+        StringArray names, failed;
+        for (int i = 0; i < songs.size() && aliveFlag->load(); ++i)
+        {
+            std::vector<float> power;
+            double sr = 44100.0;
+            mb::tonal::Points pts {};
+            if (measureFile (songs[i], *aliveFlag, power, sr) && mb::tonal::sample (toCurve (power, sr), pts))
+            {
+                measured.push_back (pts);
+                names.add (songs[i].getFileNameWithoutExtension());
+            }
+            else failed.add (songs[i].getFileName());
+            MessageManager::callAsync ([safe, done = i + 1, n = songs.size()]
+            {
+                if (auto* a = safe.getComponent()) { a->tonalStatus = "Measuring songs: " + String (done) + " of " + String (n) + "..."; a->repaint(); }
+            });
+        }
+        if (! aliveFlag->load()) return;
+        const auto pr = mb::tonal::build (measured);
+        const bool saved = pr.valid() && MasterBlasterProcessor::saveTonalRange (genre, pr, names);
+        MessageManager::callAsync ([safe, pr, saved, genre, failed, count = (int) measured.size()]
+        {
+            auto* a = safe.getComponent();
+            if (a == nullptr) return;
+            a->tonalBusy = false;
+            const String gname = mb::targets::profile (genre).name;
+            if (saved)
+                a->tonalStatus = gname + " range measured from " + String (count) + " songs."
+                                 + (failed.isEmpty() ? String() : " Could not read: " + failed.joinIntoString (", ") + ".");
+            else if (! pr.valid())
+                a->tonalStatus = "Only " + String (count) + " of the songs could be read; at least " + String (mb::tonal::kMinSongs) + " are needed.";
+            else
+                a->tonalStatus = "Could not save the range (is the user data folder writable?).";
+            a->reloadGenreRange();
+            a->repaint();
+        });
+    });
 }
 
 float Analyzer::eqResponseDb (float f) const
@@ -496,6 +618,40 @@ void Analyzer::paint (Graphics& g)
         g.strokePath (p, PathStrokeType (thick));
     };
 
+    // Genre range: a faint band in the same tilted view, aligned to the output's 200 Hz - 2 kHz level.
+    double outMid = 0.0;
+    mb::tonal::Points outPts {};
+    const bool showBand = tonal.valid() && outCurve.size() == (size_t) numPoints && outCurve[0] > -140.0f
+                          && mb::tonal::sample (outCurve, outPts, &outMid);
+    if (showBand)
+    {
+        Path upper, lower;
+        bool started = false;
+        for (int i = 0; i < numPoints; ++i)
+        {
+            const double f = mb::tonal::curveFreq (i, numPoints);
+            if (f < 25.0 || f > 18000.0) continue;
+            double c = 0.0, sp = 0.0;
+            mb::tonal::at (tonal, f, c, sp);
+            const float x = plot.getX() + plot.getWidth() * (float) i / (numPoints - 1);
+            const float yHi = jlimit (top, bottom, jmap ((float) (outMid + c + sp), specTop - specRange, specTop, bottom, top));
+            const float yLo = jlimit (top, bottom, jmap ((float) (outMid + c - sp), specTop - specRange, specTop, bottom, top));
+            if (! started) { upper.startNewSubPath (x, yHi); lower.startNewSubPath (x, yLo); started = true; }
+            else { upper.lineTo (x, yHi); lower.lineTo (x, yLo); }
+        }
+        // Band = upper edge left to right, then the lower edge back.
+        Path band (upper);
+        std::vector<Point<float>> lowPts;
+        for (Path::Iterator it (lower); it.next();) lowPts.emplace_back (it.x1, it.y1);
+        for (auto p = lowPts.rbegin(); p != lowPts.rend(); ++p) band.lineTo (*p);
+        band.closeSubPath();
+        g.setColour (colours::text.withAlpha (0.10f));
+        g.fillPath (band);
+        g.setColour (colours::text.withAlpha (0.25f));
+        g.strokePath (upper, PathStrokeType (0.8f));
+        g.strokePath (lower, PathStrokeType (0.8f));
+    }
+
     const auto aligned = alignedReference();
     if (! aligned.empty()) drawCurve (aligned, colours::ref, 1.6f, false);
     drawCurve (outCurve, colours::accent, 1.6f, true);
@@ -535,6 +691,19 @@ void Analyzer::paint (Graphics& g)
         legend (colours::text.withAlpha (0.8f), "EQ curve");
         if (refCurve.size() == (size_t) numPoints) legend (colours::ref, "Ref: " + refName);
         if (proc.state.getRawParameterValue ("matchOn")->load() > 0.5f) legend (colours::accent2, "Match EQ");
+        if (tonal.valid()) legend (colours::text.withAlpha (0.3f), String (mb::targets::profile (tonalGenre).name) + " range (" + String (tonal.songs) + " songs)");
+    }
+    // Genre range status (measuring / result) or verdict, along the bottom of the plot.
+    {
+        String line = tonalStatus.isNotEmpty() && (tonalBusy || tonalHint.isEmpty()) ? tonalStatus : tonalHint;
+        if (line.isEmpty() && tonalGenre > 0 && ! tonal.valid())
+            line = "No " + String (mb::targets::profile (tonalGenre).name) + " range yet: Targets / genre... > Measure range from my songs";
+        if (line.isNotEmpty())
+        {
+            g.setFont (FontOptions (11.0f));
+            g.setColour (tonalHint.isNotEmpty() && line == tonalHint && tonalHint.contains ("usual range (") ? colours::accent2 : colours::dim);
+            g.drawText (line, plot.toNearestInt().removeFromBottom (18).withTrimmedLeft (8), Justification::centredLeft);
+        }
     }
     if (matchStatus.isNotEmpty())
     {
@@ -1052,6 +1221,21 @@ void MeterPanel::showTargetsMenu()
     }
     m.addSeparator();
     m.addItem (100, "No genre", true, cur == 0);
+    if (cur > 0)
+    {
+        const String gname = mb::targets::profile (cur).name;
+        const auto range = MasterBlasterProcessor::loadTonalRange (cur);
+        m.addSeparator();
+        m.addSectionHeader ("Tonal balance range for " + gname + " (from your own songs)");
+        m.addItem (200, range.valid() ? "Measure again from my songs..." : "Measure range from my songs...");
+        if (range.valid())
+        {
+            PopupMenu songs;
+            for (const auto& s : MasterBlasterProcessor::tonalRangeSongs (cur)) songs.addItem (s, false, false, {});
+            m.addSubMenu ("Measured from " + String (range.songs) + " songs", songs);
+            m.addItem (201, "Remove " + gname + " range");
+        }
+    }
     m.showMenuAsync (PopupMenu::Options().withTargetComponent (&targetsButton),
                      [safe = SafePointer<MeterPanel> (this)] (int r)
     {
@@ -1064,6 +1248,14 @@ void MeterPanel::showTargetsMenu()
             p->setValueNotifyingHost (range.convertTo0to1 (jlimit (range.start, range.end, plain)));
             p->endChangeGesture();
         };
+        const int genreNow = (int) safe->proc.state.getRawParameterValue ("genre")->load();
+        if (r == 200) { if (safe->onMeasureGenreRange) safe->onMeasureGenreRange (genreNow); return; }
+        if (r == 201)
+        {
+            MasterBlasterProcessor::saveTonalRange (genreNow, {}, {});
+            if (safe->onGenreRangeChanged) safe->onGenreRangeChanged();
+            return;
+        }
         if (r >= 1 && r <= (int) std::size (platforms)) set ("targetLufs", platforms[r - 1].lufs);
         else if (r >= 100)
         {
@@ -1632,6 +1824,9 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
                                     { "GR", [&m] { return m.limGr.load(); } } }),
                                 320);
     }
+
+    meters.onMeasureGenreRange = [this] (int g) { analyzer.measureGenreRange (g); };
+    meters.onGenreRangeChanged = [this] { analyzer.reloadGenreRange(); };
 
     // Clicking a block in the Chain bar shows that copy of the effect in its panel.
     chainStrip.onShowSlot = [this] (int slot)

@@ -30,7 +30,7 @@ Scores: impact for a non-technical user (H/M/L), effort (S/M/L).
 1. ~~**#2 Auto Match starting points**~~ (done: the "A-D ideas" button).
 2. ~~**#4 Low-end balance meter**~~ (done: the "Low end" meter line).
 3. ~~**#1 Reference playback**~~ (done: the "Hear ref" button).
-4. **#3 Tonal balance target band**: planned in `docs/notes/tonal-balance-band.md`, parked until the owner picks a data source.
+4. **#3 Tonal balance target band**: done. The range is measured from the owner's own songs inside the plugin (`docs/notes/tonal-balance-band.md`).
 5. ~~**#5 Peak-after-encoding estimate**~~: tried and **dropped**.
    * A steep linear-phase 16 kHz low-pass (an encoder's bandwidth limit) feeding a true-peak detector raised the peak by at most 0.05 dB on 12 limited test masters (4 limiter styles × 0 / 6 / 12 dB drive, kick + noise + hi-hat, −1 dBTP ceiling), and by 0.01 dB on a hard-clipped square-ish tone.
    * Real encoders are reported to raise loud masters by about 1 dB. That comes mainly from their quantisation noise, which a filter cannot model.

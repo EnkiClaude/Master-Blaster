@@ -326,6 +326,56 @@ int main (int argc, char** argv)
         }
         wav.deleteFile();
     }
+    // Genre tonal range: measure three generated "songs" with the plugin's own code, check the
+    // saved file, then remove it (any range the user already had is put back afterwards).
+    const bool showTonal = argc > 2 && juce::String (argv[2]) == "tonal";
+    const auto popFile = MasterBlasterProcessor::tonalRangeFile (mb::targets::pop);
+    const auto userPopRange = popFile.existsAsFile() ? popFile.loadFileAsString() : juce::String();
+    if (auto* mbEd = dynamic_cast<MasterBlasterEditor*> (ed.get()))
+    {
+        popFile.deleteFile();
+        juce::Array<juce::File> songs;
+        for (int k = 0; k < 3; ++k)
+        {
+            const auto wav = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mb_song_" + juce::String (k) + ".wav");
+            wav.deleteFile();
+            juce::WavAudioFormat fmt;
+            std::unique_ptr<juce::AudioFormatWriter> w (fmt.createWriterFor (new juce::FileOutputStream (wav), 44100.0, 2, 24, {}, 0));
+            juce::AudioBuffer<float> b (2, 44100);
+            juce::Random rnd (10 + k);
+            const float a = 0.90f + 0.03f * (float) k; // slightly different tonal balance per song
+            float lp = 0.0f;
+            for (int sec = 0; sec < 8; ++sec)
+            {
+                for (int i = 0; i < 44100; ++i)
+                {
+                    lp = a * lp + (1.0f - a) * (rnd.nextFloat() * 2.0f - 1.0f);
+                    b.setSample (0, i, lp * 3.0f); b.setSample (1, i, lp * 3.0f);
+                }
+                w->writeFromAudioSampleBuffer (b, 0, 44100);
+            }
+            songs.add (wav);
+        }
+        auto& an = mbEd->getAnalyzer();
+        an.measureGenreRange (mb::targets::pop, juce::Array<juce::File> { songs[0] });
+        check (! MasterBlasterProcessor::loadTonalRange (mb::targets::pop).valid(), "genre range: one song is refused");
+        an.measureGenreRange (mb::targets::pop, songs);
+        for (int i = 0; i < 200 && ! MasterBlasterProcessor::loadTonalRange (mb::targets::pop).valid(); ++i)
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+        const auto pr = MasterBlasterProcessor::loadTonalRange (mb::targets::pop);
+        check (pr.valid() && pr.songs == 3 && MasterBlasterProcessor::tonalRangeSongs (mb::targets::pop).size() == 3,
+               "genre range: measured from 3 songs, saved with their names");
+        // Darker songs (a closer to 1) have less top end: the range must show the highs falling away.
+        check (pr.valid() && pr.centre[(size_t) mb::tonal::kPoints - 1] < pr.centre[4] - 6.0f, "genre range: the measured shape follows the songs");
+        check (! MasterBlasterProcessor::loadTonalRange (mb::targets::rock).valid(), "genre range: other genres are not affected");
+        if (showTonal) setValue ("genre", (float) mb::targets::pop);
+        else
+        {
+            MasterBlasterProcessor::saveTonalRange (mb::targets::pop, {}, {});
+            check (! popFile.existsAsFile(), "genre range: Remove deletes the file");
+        }
+        for (auto& f : songs) f.deleteFile();
+    }
     // For the screenshot: a rearranged chain with a second EQ, the clipper removed, and Listen on the Glue Comp.
     proc.setChainOrder ({ mb::modEq, mb::modMatch, mb::modDynEq, mb::modMulti, mb::modStereo, mb::modSat, mb::modGlue, mb::modEq + mb::kNumModules });
     proc.listenSlot.store (mb::modGlue);
@@ -343,6 +393,8 @@ int main (int argc, char** argv)
     juce::FileOutputStream os (out);
     juce::PNGImageFormat().writeImageToStream (img, os);
     proc.listenSlot.store (-1);
+    if (userPopRange.isNotEmpty()) popFile.replaceWithText (userPopRange);
+    else popFile.deleteFile();
     std::printf (failures ? "%d FAILURE(S)\n" : "PROCESSOR CHECKS PASSED\n", failures);
     return failures ? 1 : 0;
 }

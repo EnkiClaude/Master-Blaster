@@ -216,6 +216,19 @@ These buttons only change what *you* hear; the meters keep measuring the real ou
 * **White line:** your EQ settings.
 * **Purple:** the reference track you loaded, level-matched to yours.
 * **Dashed orange:** your learned Match EQ.
+* **Grey band (genre range):** where songs of your genre usually sit, measured from **songs you choose**. Your green curve inside the band is typical; above it means more than usual in that range, below means less. The line under the curves names the biggest difference, e.g. *"Pop range: Air above the usual range (+2.1 dB)"*.
+
+#### Measuring a genre range from your own songs
+1. Pick your genre: **Targets / genre...** (right column) → for example *Pop*.
+2. Open **Targets / genre...** again → **Measure range from my songs...**.
+3. Choose **3 or more** finished, released songs in that genre that you like the sound of (hold Ctrl, or Cmd on a Mac, to pick several). 5–10 is better. WAV, AIFF, FLAC, MP3 and more all work.
+4. Master Blaster measures each song in the background, which takes a few seconds per song. The band then appears whenever that genre is chosen, in every project.
+
+* The band compares **balance, not loudness**: quiet and loud songs measure the same.
+* Songs that sound alike give a narrow band; a varied choice gives a wider, more forgiving one. It's never narrower than ±1.5 dB.
+* To redo it, choose **Measure again from my songs...**. To delete it, choose **Remove ... range**. The same menu lists which songs it was measured from.
+* It's a guide, not a rule: a song can sit outside the band and still be exactly right.
+* Nothing is uploaded. The range is a small file in your user folder (*Master Blaster / Genre ranges*), and the songs themselves aren't copied.
 
 ---
 

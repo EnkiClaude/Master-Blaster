@@ -5,6 +5,7 @@
 #include "../Source/dsp/MultibandLimiter.h"
 #include "../Source/dsp/Variations.h"
 #include "../Source/dsp/ReferencePlayer.h"
+#include "../Source/dsp/TonalTargets.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -2110,6 +2111,61 @@ static void testTruePeakHighRates()
            && TruePeakDetector::strideFor (192000.0) == 4, "true-peak grid: full 16x at 44.1 / 48 kHz, 8x at 88.2 / 96, 4x at 176.4 / 192", 0);
 }
 
+// Genre tonal range built from measured songs (no shipped numbers).
+static void testTonalTargets()
+{
+    using namespace mb::tonal;
+    const int n = 240;
+    auto curve = [&] (double tiltDbPerOct, double level, double airDb, double lowDb)
+    {
+        std::vector<float> c ((size_t) n);
+        for (int i = 0; i < n; ++i)
+        {
+            const double f = curveFreq (i, n);
+            c[(size_t) i] = (float) (level + tiltDbPerOct * std::log2 (f / 1000.0) + (f > 6000.0 ? airDb : 0.0) + (f < 120.0 ? lowDb : 0.0));
+        }
+        return c;
+    };
+    std::vector<Points> songs;
+    for (double tilt : { -1.0, -0.6, -0.8, -1.2 })
+    {
+        Points pts {};
+        sample (curve (tilt, -30.0 + 4.0 * tilt, 0.0, 0.0), pts); // levels differ: the range must ignore loudness
+        songs.push_back (pts);
+    }
+    Points few {};
+    check (! build ({ songs[0], songs[1] }).valid(), "tonal range: refuses fewer than 3 songs", 2);
+    const auto pr = build (songs);
+    check (pr.valid() && pr.songs == 4, "tonal range: built from 4 songs", pr.songs);
+    double minSpread = 99.0;
+    for (auto v : pr.spread) minSpread = std::min (minSpread, (double) v);
+    check (minSpread >= 1.5 - 1e-6, "tonal range: spread never below the 1.5 dB floor", minSpread);
+
+    Points typical {};
+    sample (curve (-0.9, -12.0, 0.0, 0.0), typical);
+    const auto vIn = evaluate (typical, pr);
+    check (vIn.region < 0, "tonal range: a typical song (any loudness) reads inside", vIn.excessDb);
+
+    Points bright {};
+    sample (curve (-0.9, -20.0, 7.0, 0.0), bright);
+    const auto vAir = evaluate (bright, pr);
+    std::printf ("       (+7 dB above 6 kHz: \"%s\")\n", text (vAir).c_str());
+    check (vAir.region == air && vAir.excessDb > 1.5, "tonal range: +7 dB air reads 'Air above'", vAir.excessDb);
+
+    Points thin {};
+    sample (curve (-0.9, -20.0, 0.0, -9.0), thin);
+    const auto vLow = evaluate (thin, pr);
+    check (vLow.region == lows && vLow.excessDb < -2.0, "tonal range: -9 dB lows reads 'Lows below'", vLow.excessDb);
+
+    const auto back = fromString (toString (pr));
+    double maxErr = 0.0;
+    for (int p = 0; p < kPoints; ++p)
+        maxErr = std::max ({ maxErr, (double) std::abs (back.centre[(size_t) p] - pr.centre[(size_t) p]), (double) std::abs (back.spread[(size_t) p] - pr.spread[(size_t) p]) });
+    check (back.valid() && back.songs == 4 && maxErr < 1e-3, "tonal range: save / load round trip (max error dB)", maxErr);
+    check (! fromString ("mbtonal 1 4 nonsense").valid() && ! fromString ("").valid(), "tonal range: a damaged file is ignored", 0);
+    (void) few;
+}
+
 int main()
 {
     testHalfband();
@@ -2149,6 +2205,7 @@ int main()
     testLowEndMeter();
     testReferencePlayer();
     testTruePeakHighRates();
+    testTonalTargets();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

@@ -14,6 +14,7 @@ Draft only. Nothing has been tagged, released or merged. Branch: `claude/sharp-v
   * The Limiter's title bar shows Lo / Mid / Hi while it's on.
   * It adds about 2.5 ms of latency only while on.
 * **Genre targets.** *Targets / genre…* picks a typical loudness for your genre and checks whether the dynamics (PLR / LRA) are in the usual range.
+* **Genre range on the Analyzer.** Measure 3 or more songs you like in your genre (*Targets / genre… → Measure range from my songs…*). A grey band then shows where that genre usually sits, and a line names the biggest difference, e.g. "Air above the usual range". It compares balance, not loudness, and it's your own measurement: nothing is uploaded.
 * **New meters:**
   * **PSR**: punch in the loudest moments, with its lowest value.
   * **Crest factor**, in the report.
@@ -39,6 +40,5 @@ Draft only. Nothing has been tagged, released or merged. Branch: `claude/sharp-v
 * pluginval passes at strictness 10 (Linux, locally) and at strictness 8 in CI on macOS, Windows and Linux.
 * Audit: aliasing, limiter distortion and the frequency response are unchanged from v1.8, and processing makes 0 heap allocations (including Multiband on, reorder and the Live switch). CPU is +3–4 % vs v1.8 on the same machine.
 
-### Not in this release (needs a decision)
-* **Genre tonal-balance band** on the Analyzer: planned, waiting for a data source (`docs/notes/tonal-balance-band.md`).
+### Not in this release
 * **Peak-after-encoding meter:** tried and dropped, because a filter-based estimate can't predict real codec overshoot. The −2 dBTP advice for loud masters stays.

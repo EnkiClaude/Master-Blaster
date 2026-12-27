@@ -345,6 +345,40 @@ juce::File MasterBlasterProcessor::userPresetFolder()
         .getChildFile ("Master Blaster").getChildFile ("Presets");
 }
 
+juce::File MasterBlasterProcessor::tonalRangeFile (int genre)
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+        .getChildFile ("Master Blaster").getChildFile ("Genre ranges")
+        .getChildFile (juce::File::createLegalFileName (mb::targets::profile (genre).name) + ".txt");
+}
+
+// First line: the range; the rest: the names of the songs it was measured from.
+mb::tonal::Profile MasterBlasterProcessor::loadTonalRange (int genre)
+{
+    if (genre <= mb::targets::notSet || genre >= mb::targets::numGenres) return {};
+    juce::StringArray lines;
+    lines.addLines (tonalRangeFile (genre).loadFileAsString());
+    return lines.isEmpty() ? mb::tonal::Profile {} : mb::tonal::fromString (lines[0].toStdString());
+}
+
+juce::StringArray MasterBlasterProcessor::tonalRangeSongs (int genre)
+{
+    juce::StringArray lines;
+    lines.addLines (tonalRangeFile (genre).loadFileAsString());
+    lines.remove (0);
+    lines.removeEmptyStrings();
+    return lines;
+}
+
+bool MasterBlasterProcessor::saveTonalRange (int genre, const mb::tonal::Profile& pr, const juce::StringArray& songNames)
+{
+    if (genre <= mb::targets::notSet || genre >= mb::targets::numGenres) return false;
+    const auto f = tonalRangeFile (genre);
+    if (! pr.valid()) return f.deleteFile();
+    if (! f.getParentDirectory().createDirectory()) return false;
+    return f.replaceWithText (juce::String (mb::tonal::toString (pr)) + "\n" + songNames.joinIntoString ("\n") + "\n");
+}
+
 juce::Array<juce::File> MasterBlasterProcessor::getUserPresets() const
 {
     auto files = userPresetFolder().findChildFiles (juce::File::findFiles, false, "*.mbpreset");

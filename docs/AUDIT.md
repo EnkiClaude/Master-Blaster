@@ -327,4 +327,6 @@ v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. T
   * CPU with every module on (same machine): 96 kHz 20.9 → 20.6 %, 192 kHz 33.2 → 30.6 %. The rest of the high-rate cost scales with the sample rate.
 * **CI note.** One Linux pluginval run segfaulted after its last test (at exit). The rerun and 17 local runs (12 under gdb, including with the same seed) all passed, so it is treated as a flake for now.
 
-**Still open:** codec preview (needs a real encoder), linear-phase / HQ modes, and the genre tonal-balance band (waiting on a data source; see `docs/notes/tonal-balance-band.md`).
+* **Genre tonal range.** The Analyzer band is measured from songs the user picks (3 or more), inside the plugin. No target numbers are shipped. Details and tests are in `docs/notes/tonal-balance-band.md`. Display only: the audio path is untouched (bit-exact hashes unchanged).
+
+**Still open:** codec preview (needs a real encoder), linear-phase / HQ modes.

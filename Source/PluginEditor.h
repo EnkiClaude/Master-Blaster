@@ -129,12 +129,18 @@ public:
     void resized() override;
     void computeReference (juce::File);           // analyses a file in the background
     bool hasReference() const { return ! refCurve.empty(); }
+    // Genre tonal range: measure songs the user picks (in the background) and save the range.
+    void measureGenreRange (int genre);
+    void measureGenreRange (int genre, const juce::Array<juce::File>& songs);
+    void reloadGenreRange() { tonalGenre = -1; }
+    // Average power spectrum of a whole file (first 10 minutes), mono; false if unreadable.
+    static bool measureFile (const juce::File&, const std::atomic<bool>& alive, std::vector<float>& power, double& sampleRate);
 
 private:
     static constexpr int fftOrder = 13, fftSize = 1 << fftOrder, numPoints = 240;
     void timerCallback() override;
     void loadReference();
-    std::vector<float> toCurve (const std::vector<float>& power, double sampleRate) const;
+    static std::vector<float> toCurve (const std::vector<float>& power, double sampleRate);
     float xForFreq (float f) const;
     float eqResponseDb (float f) const;
 
@@ -151,6 +157,10 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> matchAmountAtt;
     juce::String matchStatus;
     std::vector<float> alignedReference() const;
+    mb::tonal::Profile tonal;        // the range for the chosen genre (empty if none measured)
+    int tonalGenre = -1, tonalTick = 0;
+    juce::String tonalHint, tonalStatus;
+    bool tonalBusy = false;
 public:
     void learnMatch(); // also used by the snapshot tool's checks
 private:
@@ -204,6 +214,8 @@ public:
     explicit MeterPanel (MasterBlasterProcessor&);
     void paint (juce::Graphics&) override;
     void resized() override;
+    std::function<void (int genre)> onMeasureGenreRange; // set by the editor (the Analyzer does the measuring)
+    std::function<void()> onGenreRangeChanged;
 
 private:
     void timerCallback() override;

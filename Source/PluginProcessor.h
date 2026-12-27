@@ -5,6 +5,7 @@
 #include "dsp/AutoMatch.h"
 #include "dsp/ReferencePlayer.h"
 #include "dsp/Streaming.h"
+#include "dsp/TonalTargets.h"
 
 class MasterBlasterProcessor;
 
@@ -93,6 +94,13 @@ public:
     bool saveUserPreset (const juce::String& name);
     bool loadUserPreset (const juce::File& file);
     juce::String currentPresetName { "Default" };
+
+    // ---- Genre tonal ranges (measured by the user from their own songs) ----
+    // One small text file per genre in the user data folder, shared by every session.
+    static juce::File tonalRangeFile (int genre);
+    static mb::tonal::Profile loadTonalRange (int genre);
+    static bool saveTonalRange (int genre, const mb::tonal::Profile&, const juce::StringArray& songNames);
+    static juce::StringArray tonalRangeSongs (int genre);
 
     // ---- A/B/C/D snapshots ---------------------------------------------
     // Selecting a slot stores the current settings in the active slot and
