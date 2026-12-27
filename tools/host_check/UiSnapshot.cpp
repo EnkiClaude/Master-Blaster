@@ -330,6 +330,7 @@ int main (int argc, char** argv)
     proc.setChainOrder ({ mb::modEq, mb::modMatch, mb::modDynEq, mb::modMulti, mb::modStereo, mb::modSat, mb::modGlue, mb::modEq + mb::kNumModules });
     proc.listenSlot.store (mb::modGlue);
     if (argc > 2 && juce::String (argv[2]) == "preview") proc.preview.store (mb::streaming::spotify); // renders the PREVIEW ON state
+    if (argc > 2 && juce::String (argv[2]) == "mblimit") { setValue ("limMb", 2.0f); setValue ("limGain", 8.0f); } // renders the multiband band meters
     // Keep audio flowing while the editor runs so the analyzer and meters fill in.
     for (int i = 0; i < 60; ++i)
     {

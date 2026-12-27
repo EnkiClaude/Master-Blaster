@@ -164,6 +164,7 @@ Shaves off the very tips of peaks before the limiter, so the limiter has less wo
   * **Off** (default), **Light**, **Medium**, **Strong**: how much the bands take over. Medium is a good start for kick-heavy music.
   * It adds about 2.5 ms of latency while on (your DAW compensates automatically). It is switched off in **Live** mode.
   * The Ceiling is still guaranteed by the final limiter.
+  * While it's on, the Limiter's title bar also shows **Lo / Mid / Hi**: how much each band is turned down before the final limiter. Mostly *Lo* moving means it's doing its job, keeping the kick and bass from ducking everything else.
 * **Lookahead:** 2 ms is a good default. Longer is smoother on drums but adds a little delay.
 * **True Peak:** keep on. It catches peaks that occur *between* samples, which would otherwise distort after MP3/AAC conversion.
 * **Live:** lowest-latency mode (about 0.5 ms) for recording or performing through Master Blaster. It uses a simpler sample-peak limiter and switches off oversampling, so **turn it off before you export** your final master.

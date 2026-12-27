@@ -186,6 +186,7 @@ struct ChainMeters
     bool psrValid = false;
     // Low-end balance (dB vs the energy above 200 Hz, ~3 s): sub 20-60 Hz and upper bass 60-200 Hz.
     double lowSubDb = 0.0, lowUpperDb = 0.0;
+    std::array<double, 3> limBandGrDb {}; // multiband limiting: reduction per band (0 when off)
     bool lowValid = false;
     long long loudnessBlocks = 0; // 100 ms sub-blocks measured so far (for the history graph)
 };
@@ -402,6 +403,7 @@ public:
         meters.inPeakDb = gainToDb (inPeak);
         meters.outPeakDb = gainToDb (outPeak);
         meters.limGrDb = limiter.getReductionDb();
+        for (int b = 0; b < 3; ++b) meters.limBandGrDb[(size_t) b] = currentMb ? mbLimiter.getBandReductionDb (b) : 0.0;
         meters.lowValid = lowEnd.valid();
         meters.lowSubDb = lowEnd.subDb();
         meters.lowUpperDb = lowEnd.upperDb();

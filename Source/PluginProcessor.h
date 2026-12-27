@@ -165,6 +165,7 @@ public:
         std::atomic<bool> psrValid { false };
         std::atomic<float> lowSubDb { 0.0f }, lowUpperDb { 0.0f };
         std::atomic<bool> lowValid { false };
+        std::array<std::atomic<float>, 3> limBandGr {};
         std::atomic<float> momentary { -150.0f }, shortTerm { -150.0f }, integrated { -150.0f }, correlation { 1.0f };
     } meters;
 

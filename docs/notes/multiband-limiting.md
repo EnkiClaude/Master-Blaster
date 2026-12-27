@@ -48,7 +48,7 @@ At 75 % the hi-hat is ducked a quarter as much and the master is slightly *loude
 ## Still to do
 
 1. ~~Chain integration~~ (done: one choice control instead of a toggle + knob, so latency only changes when it crosses Off).
-2. Per-band gain-reduction readout in the limiter header: not done. The header strip has no room for three more bars without crowding it; a hover readout or a bigger header would be needed.
+2. ~~Per-band gain-reduction readout~~ (done: Lo / Mid / Hi appear in the Limiter's title bar only while Multiband is on; `ui_snapshot ... mblimit` renders that state).
 3. ~~Live mode: skip the stage~~ (done).
 4. ~~Audit numbers~~ (done, `tools/audit/audit.cpp` section 2, Clean style, 48 kHz):
    * 40 Hz sine at 6 dB GR, THD: Off < 0.001 %, Light 0.002 %, Medium 0.005 %, Strong < 0.001 %.

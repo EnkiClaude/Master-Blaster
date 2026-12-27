@@ -63,7 +63,7 @@ private:
 class GrStrip : public juce::Component, private juce::Timer
 {
 public:
-    struct Item { juce::String name; std::function<float()> value; };
+    struct Item { juce::String name; std::function<float()> value; std::function<bool()> active = {}; }; // inactive items are hidden
     explicit GrStrip (std::vector<Item> items, float maxDb = 12.0f);
     void paint (juce::Graphics&) override;
 

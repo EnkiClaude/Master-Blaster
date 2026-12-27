@@ -162,6 +162,7 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
     meters.shortTermMax.store ((float) m.shortTermMax);
     meters.psr.store ((float) m.psr); meters.psrMin.store ((float) m.psrMin); meters.crest.store ((float) m.crest);
     meters.psrValid.store (m.psrValid);
+    for (int b = 0; b < 3; ++b) meters.limBandGr[(size_t) b].store ((float) m.limBandGrDb[(size_t) b]);
     meters.lowSubDb.store ((float) m.lowSubDb); meters.lowUpperDb.store ((float) m.lowUpperDb); meters.lowValid.store (m.lowValid);
     meters.measuredSeconds.store ((float) m.measuredSeconds);
     // Loudness history: one entry per new 100 ms block

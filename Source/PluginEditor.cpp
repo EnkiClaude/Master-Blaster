@@ -170,9 +170,14 @@ void GrStrip::paint (Graphics& g)
 {
     const int n = (int) items.size();
     const float w = (float) getWidth() / (float) n;
+    // Active items are drawn right-aligned in their order; hidden ones leave the space on the left empty.
+    int shownCount = 0;
+    for (const auto& it : items) if (! it.active || it.active()) ++shownCount;
+    int slot = n - shownCount;
     for (int i = 0; i < n; ++i)
     {
-        auto cell = Rectangle<float> (w * (float) i, 0.0f, w, (float) getHeight()).reduced (3.0f, 0.0f);
+        if (items[(size_t) i].active && ! items[(size_t) i].active()) continue;
+        auto cell = Rectangle<float> (w * (float) slot++, 0.0f, w, (float) getHeight()).reduced (3.0f, 0.0f);
         g.setColour (colours::dim);
         g.setFont (FontOptions (10.0f));
         g.drawText (items[(size_t) i].name, cell.removeFromLeft (22.0f), Justification::centredLeft);
@@ -1617,9 +1622,16 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     clip.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                  { "", [&m] { return m.clip.load(); } } }),
                              70);
-    lim.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
-                                { "GR", [&m] { return m.limGr.load(); } } }),
-                            120);
+    {
+        // With Multiband on, the reduction of each band before the final limiter shows next to its GR.
+        auto mbOn = [this] { return proc.state.getRawParameterValue ("limMb")->load() > 0.5f && proc.state.getRawParameterValue ("limOn")->load() > 0.5f; };
+        lim.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
+                                    { "Lo", [&m] { return m.limBandGr[0].load(); }, mbOn },
+                                    { "Mid", [&m] { return m.limBandGr[1].load(); }, mbOn },
+                                    { "Hi", [&m] { return m.limBandGr[2].load(); }, mbOn },
+                                    { "GR", [&m] { return m.limGr.load(); } } }),
+                                320);
+    }
 
     // Clicking a block in the Chain bar shows that copy of the effect in its panel.
     chainStrip.onShowSlot = [this] (int slot)
