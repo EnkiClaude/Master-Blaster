@@ -2079,6 +2079,37 @@ static void testReferencePlayer()
     }
 }
 
+// High sample rates: the true-peak detector evaluates a coarser grid (8x at 96 kHz, 4x at 192 kHz),
+// which is just as fine in absolute time; its worst-case underestimate must stay small.
+static void testTruePeakHighRates()
+{
+    for (double fs : { 96000.0, 192000.0 })
+    {
+        double worstCoarse = 0.0, worstFull = 0.0;
+        for (double f = 997.0; f < 0.2 * fs; f *= 1.37) // up to 19 / 38 kHz: well above the audio band
+            for (double ph : { 0.1, 0.77, 1.9, 2.6 })
+            {
+                TruePeakDetector coarse, full;
+                coarse.setStride (TruePeakDetector::strideFor (fs));
+                double pc = 0.0, pf = 0.0;
+                for (int i = 0; i < 4000; ++i)
+                {
+                    const double x = std::sin (2 * kPi * f / fs * i + ph);
+                    pc = std::max (pc, coarse.process (x));
+                    pf = std::max (pf, full.process (x));
+                }
+                worstCoarse = std::max (worstCoarse, -gainToDb (pc));
+                worstFull = std::max (worstFull, -gainToDb (pf));
+            }
+        std::printf ("       (%.0f kHz: worst true-peak underestimate %.4f dB coarse grid, %.4f dB full 16x)\n", fs / 1000.0, worstCoarse, worstFull);
+        check (worstCoarse < 0.05, fs > 100000.0 ? "true peak at 192 kHz, 4x grid: worst underestimate (dB)"
+                                                 : "true peak at 96 kHz, 8x grid: worst underestimate (dB)", worstCoarse);
+    }
+    TruePeakDetector d;
+    check (TruePeakDetector::strideFor (44100.0) == 1 && TruePeakDetector::strideFor (48000.0) == 1 && TruePeakDetector::strideFor (88200.0) == 2
+           && TruePeakDetector::strideFor (192000.0) == 4, "true-peak grid: full 16x at 44.1 / 48 kHz, 8x at 88.2 / 96, 4x at 176.4 / 192", 0);
+}
+
 int main()
 {
     testHalfband();
@@ -2117,6 +2148,7 @@ int main()
     testVariations();
     testLowEndMeter();
     testReferencePlayer();
+    testTruePeakHighRates();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

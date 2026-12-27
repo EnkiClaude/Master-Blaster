@@ -319,6 +319,12 @@ v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. T
 
     That is +3–4 %, mostly the 16-sample EQ coefficient steps and the new meters. The CPU row in the table above was measured on a faster machine.
   * Multiband limiting adds about 1.2 points at 44.1 kHz while on.
+* **High sample rates (refinement).**
+  * Saturate / Clipper oversampling already scaled with the rate (8x up to 50 kHz, 4x up to 100 kHz, 2x above).
+  * The true-peak detectors (limiter and meter) always ran 16x. They now evaluate 8x at 88.2/96 kHz and 4x at 176.4/192 kHz, the same 1/768000 s grid in absolute time, via a second, reordered coefficient table.
+  * Worst-case true-peak underestimate for sines up to 0.2 fs, coarse grid vs full 16x: 0.000 vs 0.000 dB at both rates.
+  * 44.1/48 kHz stay bit-exact and equally fast.
+  * CPU with every module on (same machine): 96 kHz 20.9 → 20.6 %, 192 kHz 33.2 → 30.6 %. The rest of the high-rate cost scales with the sample rate.
 * **CI note.** One Linux pluginval run segfaulted after its last test (at exit). The rerun and 17 local runs (12 under gdb, including with the same seed) all passed, so it is treated as a flake for now.
 
-**Still open:** codec preview (needs a real encoder), linear-phase / HQ modes, high-sample-rate oversampling reduction, per-band readout for multiband limiting, and the genre tonal-balance band (waiting on a data source; see `docs/notes/tonal-balance-band.md`).
+**Still open:** codec preview (needs a real encoder), linear-phase / HQ modes, per-band readout for multiband limiting, and the genre tonal-balance band (waiting on a data source; see `docs/notes/tonal-balance-band.md`).

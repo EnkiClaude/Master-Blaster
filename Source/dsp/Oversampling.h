@@ -232,6 +232,16 @@ public:
         // vertical multiply-add the compiler vectorises without reordering any
         // floating-point maths. Single precision is ample for peak detection
         // (error ~1e-7 relative).
+        // Two coefficient tables. coef: phases in natural order (the full-rate path, unchanged).
+        // coefCoarse: the phases of coarser grids first (kOver/2 steps, then kOver/4, ...), so a
+        // high sample rate can evaluate only the first lanes (setStride).
+        {
+            int lane = 0;
+            for (int step = kOver / 2; step >= 1; step /= 2)
+                for (int p = step; p < kOver; p += step)
+                    if (std::find (lanePhase.begin(), lanePhase.begin() + lane, p) == lanePhase.begin() + lane)
+                        lanePhase[(size_t) lane++] = p;
+        }
         l1Max = 0.0;
         for (int p = 1; p < kOver; ++p)
         {
@@ -245,10 +255,28 @@ public:
             }
             l1Max = std::max (l1Max, l1);
         }
+        for (int lane = 0; lane < kOver - 1; ++lane)
+            for (int k = 0; k < kTaps; ++k)
+                coefCoarse[(size_t) k][(size_t) lane] = coef[(size_t) k][(size_t) lanePhase[(size_t) lane] - 1];
         reset();
     }
 
     void reset() { hist.fill (0.0f); pos = 0; }
+
+    // Evaluate only every stride-th interpolated point (1, 2, 4 ... up to kOver / 2). At high
+    // sample rates a coarser grid is just as fine in absolute time: 16x at 48 kHz, 8x at 96 kHz
+    // and 4x at 192 kHz all resolve peaks to 1/768000 s.
+    void setStride (int s) noexcept
+    {
+        stride = 1;
+        while (stride * 2 <= s && stride * 2 <= kOver / 2) stride *= 2;
+        const size_t lanes = (size_t) (kOver / stride - 1);
+        nvUsed = std::min (kPhasesPadded / 4, (lanes + 3) / 4);
+    }
+    static int strideFor (double sampleRate) noexcept
+    {
+        return sampleRate >= 176000.0 ? 4 : sampleRate >= 88000.0 ? 2 : 1;
+    }
 
     // Callers that only care about peaks above some level (the limiter: its
     // ceiling; a max-hold meter: the current maximum) can set it here. When the
@@ -276,11 +304,47 @@ public:
         }
 
         alignas (32) std::array<float, kPhasesPadded> acc {};
+        // Fixed lane counts so each case compiles to fully unrolled code (the full-rate case is
+        // exactly the code it always was).
+        if (stride == 1) accumulate<kPhasesPadded / 4> (coef, h, acc.data());
+        else if (nvUsed == 1) accumulate<1> (coefCoarse, h, acc.data());
+        else accumulate<2> (coefCoarse, h, acc.data());
+        std::array<double, (size_t) kOver + 1> v {};
+        v[0] = s0;
+        v[(size_t) kOver] = s1;
+        if (stride == 1)
+            for (int p = 0; p < kOver - 1; ++p) v[(size_t) p + 1] = std::abs ((double) acc[(size_t) p]);
+        else
+            for (int lane = 0; lane < kOver / stride - 1; ++lane) v[(size_t) lanePhase[(size_t) lane]] = std::abs ((double) acc[(size_t) lane]);
+        int best = 0;
+        peak = 0.0;
+        for (int i = 0; i <= kOver; i += stride)
+            if (v[(size_t) i] > peak) { peak = v[(size_t) i]; best = i; }
+        // Parabolic refinement: the true maximum usually falls between grid points.
+        if (best > 0 && best < kOver)
+        {
+            const double a = v[(size_t) (best - stride)], b = peak, c = v[(size_t) (best + stride)];
+            const double den = a - 2.0 * b + c;
+            if (den < 0.0)
+            {
+                const double d = 0.5 * (a - c) / den;
+                peak = std::max (peak, b - 0.25 * (a - c) * d);
+            }
+        }
+        return peak;
+    }
+
+private:
+    using CoefTable = std::array<std::array<float, ((size_t) Over - 1 + 7) / 8 * 8>, (size_t) Taps>;
+
+    template <size_t nv>
+    static inline void accumulate (const CoefTable& coef, const float* h, float* acc) noexcept
+    {
+        static_assert (nv >= 1 && nv <= kPhasesPadded / 4, "lane count");
 #if defined(__GNUC__) || defined(__clang__)
         // Keep the phase sums in vector registers across the taps (GCC/Clang vector
         // extensions; they compile to SSE/AVX on x86 and NEON on ARM).
         typedef float v4 __attribute__ ((vector_size (16)));
-        constexpr size_t nv = kPhasesPadded / 4;
         v4 sums[nv];
         for (size_t j = 0; j < nv; ++j) sums[j] = v4 { 0.0f, 0.0f, 0.0f, 0.0f };
         for (int k = 0; k < kTaps; ++k)
@@ -295,10 +359,9 @@ public:
                 sums[j] += cv * hv;
             }
         }
-        std::memcpy (acc.data(), sums, sizeof (sums));
+        std::memcpy (acc, sums, sizeof (sums));
 #elif defined(_M_X64) || defined(_M_IX86)
         // MSVC on x86: the same register-resident sums with SSE intrinsics.
-        constexpr size_t nv = kPhasesPadded / 4;
         __m128 sums[nv];
         for (size_t j = 0; j < nv; ++j) sums[j] = _mm_setzero_ps();
         for (int k = 0; k < kTaps; ++k)
@@ -307,43 +370,25 @@ public:
             const float* c = coef[(size_t) k].data();
             for (size_t j = 0; j < nv; ++j) sums[j] = _mm_add_ps (sums[j], _mm_mul_ps (_mm_load_ps (c + 4 * j), hv));
         }
-        for (size_t j = 0; j < nv; ++j) _mm_store_ps (acc.data() + 4 * j, sums[j]);
+        for (size_t j = 0; j < nv; ++j) _mm_store_ps (acc + 4 * j, sums[j]);
 #else
         for (int k = 0; k < kTaps; ++k)
         {
             const float hk = h[k];
             const float* c = coef[(size_t) k].data();
-            for (size_t p = 0; p < kPhasesPadded; ++p) acc[p] += c[p] * hk;
+            for (size_t p = 0; p < 4 * nv; ++p) acc[p] += c[p] * hk;
         }
 #endif
-        std::array<double, (size_t) kOver + 1> v {};
-        v[0] = s0;
-        v[(size_t) kOver] = s1;
-        for (int p = 0; p < kOver - 1; ++p) v[(size_t) p + 1] = std::abs ((double) acc[(size_t) p]);
-        int best = 0;
-        peak = 0.0;
-        for (int i = 0; i <= kOver; ++i)
-            if (v[(size_t) i] > peak) { peak = v[(size_t) i]; best = i; }
-        // Parabolic refinement: the true maximum usually falls between grid points.
-        if (best > 0 && best < kOver)
-        {
-            const double a = v[(size_t) best - 1], b = peak, c = v[(size_t) best + 1];
-            const double den = a - 2.0 * b + c;
-            if (den < 0.0)
-            {
-                const double d = 0.5 * (a - c) / den;
-                peak = std::max (peak, b - 0.25 * (a - c) * d);
-            }
-        }
-        return peak;
     }
 
-private:
     static constexpr size_t kPhasesPadded = ((size_t) kOver - 1 + 7) / 8 * 8;
-    alignas (32) std::array<std::array<float, kPhasesPadded>, (size_t) kTaps> coef {};
+    alignas (32) CoefTable coef {}, coefCoarse {};
     alignas (32) std::array<float, (size_t) kTaps * 2 + 1> hist {};
     size_t pos = 0;
     double l1Max = 1.0, skipBelow = 0.0;
+    std::array<int, (size_t) kOver> lanePhase {};
+    int stride = 1;
+    size_t nvUsed = kPhasesPadded / 4;
 };
 
 using TruePeakDetector = TruePeakDetectorT<16, 48, 80>;

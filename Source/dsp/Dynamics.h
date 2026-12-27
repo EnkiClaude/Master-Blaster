@@ -286,6 +286,7 @@ public:
     void prepare (double sr, double maxLookaheadMs)
     {
         sampleRate = sr;
+        for (auto& d : tp) d.setStride (TruePeakDetector::strideFor (sr)); // coarser grid at 88.2 kHz and up
         maxLen = std::max (2, (int) std::ceil (maxLookaheadMs * 0.001 * sr) + 1);
         for (auto& ch : chans)
         {

@@ -223,6 +223,7 @@ public:
         limiter.setLive (currentLive);
         limiter.setLookahead (currentLookahead);
         mbLimiter.prepare (sr, kMaxLookaheadMs);
+        for (auto& d : outTp) d.setStride (TruePeakDetector::strideFor (sr));
         lowEnd.prepare (sr);
         mbLimiter.setLookahead (currentLookahead);
         currentMb = mbWanted();
