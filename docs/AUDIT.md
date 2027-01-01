@@ -319,6 +319,20 @@ v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. T
 
     That is +3–4 %, mostly the 16-sample EQ coefficient steps and the new meters. The CPU row in the table above was measured on a faster machine.
   * Multiband limiting adds about 1.2 points at 44.1 kHz while on.
+* **CPU optimisation pass (output bit-identical).** Every change keeps the audio, and the meters, bit-for-bit the same. Checked by the bit-exact hashes, a 1,500-block random-automation comparison against the previous code (parameters, order, Listen, Live; 44.1 and 96 kHz), the audit's quality numbers (identical to the last digit) and a new test that the stereo oversampler equals two mono ones.
+  * **Saturate / Clipper oversampling:** both channels now run in lockstep through fixed-size half-band stages. The four allpass chains are independent, so the CPU overlaps them. Same operations in the same order per channel.
+  * **True-peak skip test:** the limiter and meter detectors skip the full 16x evaluation when no inter-sample peak can matter. The test is now a per-tap bound (48 multiply-adds, always at or above the real value) instead of max |x| times the worst-case filter gain. It holds far more often.
+  * **Compressors:** the dB conversion is skipped when the level is clearly below the knee, where the reduction is exactly 0. This matters because Multiband alone has 9 compressors.
+  * **Per-chunk work:** the smoothing targets (about 20 log/pow calls) and the dynamics setup were recomputed every 16 samples. Now that happens only when a setting, the sample rate or the active order changes. The host side passes settings every block, so the chain compares them first.
+  * **Meters:** the limiter's GR and the true-peak max are converted to dB once per block instead of every sample.
+  * **Start-up:** the oversampler delay measurement (about 50 ms per chain creation or rate change) is remembered per (factor, rate).
+  * CPU, same machine, before → after:
+
+    | | 48 kHz | 96 kHz | 192 kHz |
+    |---|---|---|---|
+    | Everything on | 15.3 → 8.3 % | 23.8 → 13.3 % | 35.0 → 21.9 % |
+    | Default settings | 5.4 → 2.3 % | 10.1 → 4.5 % | 17.9 → 9.0 % |
+
 * **High sample rates (refinement).**
   * Saturate / Clipper oversampling already scaled with the rate (8x up to 50 kHz, 4x up to 100 kHz, 2x above).
   * The true-peak detectors (limiter and meter) always ran 16x. They now evaluate 8x at 88.2/96 kHz and 4x at 176.4/192 kHz, the same 1/768000 s grid in absolute time, via a second, reordered coefficient table.

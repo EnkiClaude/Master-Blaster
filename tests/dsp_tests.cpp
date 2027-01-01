@@ -2166,6 +2166,32 @@ static void testTonalTargets()
     (void) few;
 }
 
+// The stereo oversampler must be bit-identical to two mono Oversampler8x, at 2x, 4x and 8x.
+static void testStereoOversamplerExact()
+{
+    for (int stages = 1; stages <= 3; ++stages)
+    {
+        Oversampler8x ml, mr;
+        StereoOversampler st;
+        ml.setStages (stages); mr.setStages (stages); st.setStages (stages);
+        std::mt19937 rng (7 + stages);
+        std::normal_distribution<double> nd (0.0, 0.5);
+        auto fn = [] (double x) { return std::tanh (3.0 * x + 0.2); };
+        int mismatches = 0;
+        for (int i = 0; i < 20000; ++i)
+        {
+            const double xl = nd (rng), xr = nd (rng);
+            const double el = ml.process (xl, fn), er = mr.process (xr, fn);
+            double l = xl, r = xr;
+            st.process (l, r, [&fn] (double& a, double& b) { a = fn (a); b = fn (b); });
+            if (l != el || r != er) ++mismatches;
+        }
+        check (mismatches == 0, stages == 1 ? "stereo oversampler = two mono ones, bit for bit (2x)"
+                              : stages == 2 ? "stereo oversampler = two mono ones, bit for bit (4x)"
+                                            : "stereo oversampler = two mono ones, bit for bit (8x)", mismatches);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -2206,6 +2232,7 @@ int main()
     testReferencePlayer();
     testTruePeakHighRates();
     testTonalTargets();
+    testStereoOversamplerExact();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

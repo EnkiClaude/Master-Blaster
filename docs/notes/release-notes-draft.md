@@ -28,7 +28,8 @@ Draft only. Nothing has been tagged, released or merged. Branch: `claude/sharp-v
 
 ### Improved
 * EQ automation is smoother: its coefficients update every 16 samples instead of 32.
-* Lighter at 96 / 192 kHz: the true-peak detection works on a coarser grid that is just as accurate there (192 kHz: 33 % → 31 % of a core).
+* **About half the CPU.** Default settings at 48 kHz went from 5.4 % to 2.3 % of one core; with every module on, from 15.3 % to 8.3 %. The sound is bit-for-bit identical: the same work, done smarter (both channels oversampled together, peak checks skipped when a peak can't matter, settings recomputed only when they change).
+* Opening the plugin and changing the sample rate are quicker.
 * Reopening the window restores the reference curve.
 
 ### Compatibility

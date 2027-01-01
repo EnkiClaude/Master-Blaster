@@ -86,6 +86,9 @@ public:
             aAvg = msToCoef (std::max (300.0, releaseMs * 4.0), sampleRate);
             aPost = msToCoef (std::clamp (attackMs * 0.3, 0.5, 8.0), sampleRate);
         }
+        // Below this linear level the static curve is exactly 0 dB, so the dB conversion can be
+        // skipped (0.1 % inside the knee's lower edge, so the result is identical).
+        belowKneeLin = std::pow (10.0, (thr - 0.5 * knee) / 20.0) * 0.999;
     }
 
     // Static curve: gain reduction in dB (>= 0) for an input level in dB.
@@ -117,7 +120,7 @@ public:
             rmsState = undenorm (level * level + (rmsState - level * level) * aRms);
             level = std::sqrt (rmsState * 2.0); // a sine's RMS reads as its peak, so thresholds stay comparable
         }
-        const double xL = staticReduction (gainToDb (level, -200.0));
+        const double xL = level < belowKneeLin ? 0.0 : staticReduction (gainToDb (level, -200.0));
         if (! autoRel)
         {
             yL = xL > yL ? aA * yL + (1.0 - aA) * xL : aR * yL + (1.0 - aR) * xL;
@@ -179,7 +182,7 @@ private:
 
     double sampleRate = 44100.0;
     double lastGain = 1.0;
-    double thr = 0.0, slope = 0.0, knee = 6.0;
+    double thr = 0.0, slope = 0.0, knee = 6.0, belowKneeLin = 0.0;
     double aA = 0.0, aR = 0.0, aRms = 0.0, aRFast = 0.0, aASlow = 0.0, aRSlow = 0.0;
     bool autoRel = false;
     double yL = 0.0, yF = 0.0, yS = 0.0, rmsState = 0.0;
@@ -347,7 +350,7 @@ public:
         }
         for (auto& d : delay) d.reset();
         for (auto& t : tp) t.reset();
-        grDb = 0.0;
+        lastMinGain = 1.0;
     }
 
     inline void process (double& l, double& r) noexcept
@@ -390,10 +393,11 @@ public:
         const double dl = delay[0].process (l), dr = delay[1].process (r);
         l = dl * gl;
         r = dr * gr;
-        grDb = -gainToDb (std::min (gl, gr), -100.0);
+        lastMinGain = std::min (gl, gr);
     }
 
-    double getReductionDb() const noexcept { return grDb; }
+    // Converted on request (once per block), not per sample.
+    double getReductionDb() const noexcept { return -gainToDb (lastMinGain, -100.0); }
 
 private:
     static constexpr double kShortRampMs = 0.35, kMaxHoldMs = 30.0;
@@ -506,6 +510,6 @@ private:
     int style = classic;
     double link = 1.0, transients = 0.0;
     double fastMul = 1.0, autoScale = 1.5, styleTransients = 0.0;
-    double slowCoef = 0.999, grDb = 0.0;
+    double slowCoef = 0.999, lastMinGain = 1.0;
 };
 } // namespace mb

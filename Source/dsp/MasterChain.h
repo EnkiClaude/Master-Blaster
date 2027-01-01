@@ -24,6 +24,10 @@
 #include "MatchEq.h"
 #include <array>
 #include <memory>
+#include <mutex>
+#include <cstring>
+#include <type_traits>
+#include <vector>
 
 namespace mb
 {
@@ -209,9 +213,10 @@ public:
     void prepare (double sr)
     {
         fs = sr;
+        targetsDirty = true;
         // Oversampling factor for this rate (8x / 4x / 2x) and its measured delay.
         osStages = Oversampler8x::stagesFor (sr);
-        for (auto* set : { &os, &clipOs }) for (auto& o : *set) o.setStages (osStages);
+        os.setStages (osStages); clipOs.setStages (osStages);
         satLatency = measureOversamplerDelay (osStages, sr);
         if (second) second->prepare (sr);
         for (auto& s : smooth) s.prepare (sr / kChunk, 20.0);
@@ -283,10 +288,10 @@ public:
         for (auto& set : dynComp) for (auto& c : set) c.reset();
         glue.reset();
         for (auto& f : scHpf) f.reset();
-        for (auto& o : os) o.reset();
+        os.reset();
         for (auto& d : satBypassDelay) d.reset();
         for (auto& d : clipBypassDelay) d.reset();
-        for (auto& o : clipOs) o.reset();
+        clipOs.reset();
         for (auto& d : dc) d.reset();
         for (auto& d : dryDelay) d.reset();
         for (auto& d : dcFilter) d.reset();
@@ -311,8 +316,14 @@ public:
     // copy2: settings of the second copies (only their effect fields are used).
     void setParams (const ChainParams& p, const ChainParams* copy2 = nullptr) noexcept
     {
-        params = p;
-        params.orderCount = std::clamp (params.orderCount, 0, (int) kMaxSlots);
+        // The host side calls this every block, usually with unchanged settings: only a real
+        // change marks the cached targets stale. (A byte compare can only err towards
+        // "changed", e.g. -0.0 vs 0.0, which just recomputes.)
+        static_assert (std::is_trivially_copyable_v<ChainParams>, "ChainParams is compared bytewise");
+        ChainParams next = p;
+        next.orderCount = std::clamp (next.orderCount, 0, (int) kMaxSlots);
+        if (std::memcmp (&next, &params, sizeof (ChainParams)) != 0) targetsDirty = true;
+        params = next;
         previewTarget = p.previewGainDb == 0.0 ? 1.0 : dbToGain (std::clamp (p.previewGainDb, -40.0, 20.0));
         setupAudition();
         if (second)
@@ -325,6 +336,7 @@ public:
             // Shared, chain-wide settings the second copies need (the clipper's threshold follows the drive and ceiling).
             q.limGainDb = p.limGainDb; q.limCeilingDb = p.limCeilingDb; q.limOn = p.limOn;
             q.liveMode = p.liveMode; q.listen = -1; q.compare = 0; q.monitor = 0; q.previewGainDb = 0.0;
+            if (std::memcmp (&q, &second->params, sizeof (ChainParams)) != 0) second->targetsDirty = true;
             second->params = q; // its order is adopted together with ours (see adoptOrder)
         }
         if (! sameOrder()) orderPending = true;
@@ -372,6 +384,7 @@ public:
         // The output true-peak meter is a max-hold, so it only needs to resolve peaks above the current maximum.
         const double tpHold = meters.truePeakMaxDb > -140.0 ? dbToGain (meters.truePeakMaxDb) * 0.999 : 0.0;
         outTp[0].setSkipBelow (tpHold); outTp[1].setSkipBelow (tpHold);
+        tpMaxBlock = 0.0;
         for (int start = 0; start < n; start += kChunk)
         {
             const int len = std::min (kChunk, n - start);
@@ -391,6 +404,7 @@ public:
                 outPeak = std::max (outPeak, std::max (std::abs (l), std::abs (r)));
             }
         }
+        meters.truePeakMaxDb = std::max (meters.truePeakMaxDb, gainToDb (tpMaxBlock));
         // Safety net: if anything inside still blew up, start clean and output silence.
         bool finite = true;
         for (int i = 0; i < n; ++i) finite &= std::isfinite (L[i]) && std::isfinite (R[i]);
@@ -484,6 +498,35 @@ private:
     // Moves every smoother one chunk forward and recomputes filter coefficients.
     void updateCoefficients (bool snap) noexcept
     {
+        // The targets (and the dynamics settings) only change when the parameters, the sample
+        // rate or the active order do, so they are recomputed only then, not every chunk.
+        if (targetsDirty || snap)
+        {
+            targetsDirty = false;
+            computeTargets();
+            setDynamicsParams();
+        }
+        const double* targets = cachedTargets;
+        bool anyChange = snap;
+        for (int i = 0; i < kNumSmooth; ++i)
+        {
+            auto& s = smooth[(size_t) i];
+            if (snap) s.reset (targets[i]);
+            else
+            {
+                const double before = s.value();
+                s.setTarget (targets[i]);
+                if (s.isSmoothing()) s.advance (1);
+                anyChange |= before != s.value();
+            }
+        }
+        updateActivity (snap);
+        if (! anyChange && coeffsValid) return;
+        updateFilters();
+    }
+
+    void computeTargets() noexcept
+    {
         const auto& p = params;
         auto oneHot = [] (int sel, int idx) { return sel == idx ? 1.0 : 0.0; };
         const double targets[kNumSmooth] = {
@@ -514,22 +557,11 @@ private:
             p.matchGainsDb[9] * p.matchAmount
         };
         static_assert (MatchEq::kBands == 10, "update the match targets above");
-        bool anyChange = snap;
-        for (int i = 0; i < kNumSmooth; ++i)
-        {
-            auto& s = smooth[(size_t) i];
-            if (snap) s.reset (targets[i]);
-            else
-            {
-                const double before = s.value();
-                s.setTarget (targets[i]);
-                if (s.isSmoothing()) s.advance (1);
-                anyChange |= before != s.value();
-            }
-        }
-        setDynamicsParams();
-        updateActivity (snap);
-        if (! anyChange && coeffsValid) return;
+        std::copy (targets, targets + kNumSmooth, cachedTargets);
+    }
+
+    void updateFilters() noexcept
+    {
         coeffsValid = true;
 
         if (params.lowCutSlope != lowCutSlopeApplied)
@@ -640,8 +672,8 @@ private:
                      [this, b, ms] { dynBandMS[b].resetChannel (ms - 1); dynScMS[b].resetChannel (ms - 1); dynComp[b][(size_t) ms].reset(); });
         }
         upd (act.glue, live (kWetComp), [this] { glue.reset(); for (auto& f : scHpf) f.reset(); autoMakeupDb = 0.0; });
-        upd (act.sat, live (kWetSat), [this] { for (auto& o : os) o.reset(); for (auto& d : dc) d.reset(); });
-        upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); adaaPrev = {}; adaaPrevF = {}; for (auto& d : clipDc) d.reset(); });
+        upd (act.sat, live (kWetSat), [this] { os.reset(); for (auto& d : dc) d.reset(); });
+        upd (act.clip, live (kWetClip), [this] { clipOs.reset(); adaaPrev = {}; adaaPrevF = {}; for (auto& d : clipDc) d.reset(); });
     }
 
     struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, bandW = false, safe = false, mbLR = false, mbM = false, mbS = false,
@@ -672,6 +704,7 @@ private:
     // Switches to the requested order. Called with the output fully ducked (or before playback starts).
     void adoptOrder() noexcept
     {
+        targetsDirty = true; // the "on" flags depend on the active order
         activeCount = params.orderCount;
         for (int i = 0; i < kMaxSlots; ++i) activeOrder[(size_t) i] = params.order[(size_t) i];
         orderPending = false;
@@ -996,8 +1029,11 @@ private:
                 const double tb = std::tanh (b);
                 const double norm = 1.0 / (d * (1.0 - tb * tb));
                 auto shaper = [=] (double x) { return x + ((std::tanh (d * x + b) - tb) * norm - x) * m; };
-                const double sl = dc[0].process (currentLive ? shaper (l) : os[0].process (l, shaper));
-                const double sr = dc[1].process (currentLive ? shaper (r) : os[1].process (r, shaper));
+                double ol = l, orr = r;
+                if (currentLive) { ol = shaper (l); orr = shaper (r); }
+                else os.process (ol, orr, [&shaper] (double& a, double& b) { a = shaper (a); b = shaper (b); });
+                const double sl = dc[0].process (ol);
+                const double sr = dc[1].process (orr);
                 const double wet = v (kWetSat);
                 l = mix (bl, sl, wet); r = mix (br, sr, wet);
             }
@@ -1051,8 +1087,9 @@ private:
                 };
                 auto clipL = clipperFor (adaaPrev[0], adaaPrevF[0]);
                 auto clipR = clipperFor (adaaPrev[1], adaaPrevF[1]);
-                double cl = currentLive ? curve (l) : clipOs[0].process (l, clipL);
-                double cr = currentLive ? curve (r) : clipOs[1].process (r, clipR);
+                double cl = l, cr = r;
+                if (currentLive) { cl = curve (l); cr = curve (r); }
+                else clipOs.process (cl, cr, [&clipL, &clipR] (double& a, double& b) { a = clipL (a); b = clipR (b); });
                 {
                     // An asymmetric clip leaves a DC offset (the DC filter is before the drive,
                     // so it cannot catch it). High-pass what the clipper removed, at 5 Hz, and
@@ -1166,7 +1203,7 @@ private:
         // Metering of the processed signal (before compare and dither)
         loud.process (l, r);
         const double tp = std::max (outTp[0].process (l), outTp[1].process (r));
-        meters.truePeakMaxDb = std::max (meters.truePeakMaxDb, gainToDb (tp));
+        tpMaxBlock = std::max (tpMaxBlock, tp); // converted to dB once per block (identical: the conversion is monotonic)
         updatePsr (tp, l, r);
         lowEnd.process (l, r);
         corrXY = corrXY * corrDecay + l * r;
@@ -1278,7 +1315,21 @@ private:
     static inline double dbToGainFast (double db) noexcept { return std::exp (db * 0.11512925464970229); }
 
     // Measures the oversampler's phase delay at 1 kHz (48 kHz reference) and rounds it to whole samples.
+    // The result depends only on (stages, sampleRate), so it is measured once per pair and
+    // remembered: creating a chain or changing the rate then costs almost nothing.
+    // Never called on the audio thread.
     static int measureOversamplerDelay (int stages = 3, double sampleRate = 48000.0)
+    {
+        static std::mutex lock;
+        static std::vector<std::pair<std::pair<int, double>, int>> known;
+        std::lock_guard<std::mutex> g (lock);
+        for (const auto& k : known)
+            if (k.first.first == stages && k.first.second == sampleRate) return k.second;
+        const int d = measureOversamplerDelayUncached (stages, sampleRate);
+        known.push_back ({ { stages, sampleRate }, d });
+        return d;
+    }
+    static int measureOversamplerDelayUncached (int stages, double sampleRate)
     {
         Oversampler8x o;
         o.setStages (stages);
@@ -1323,11 +1374,11 @@ private:
     std::array<double, 2> dynFloor { 0.5, 0.5 };
     Compressor glue;
     std::array<Svf, 2> scHpf;
-    std::array<Oversampler8x, 2> os;
+    StereoOversampler os;
     int osStages = 3;
     std::array<DelayLine, 2> satBypassDelay;
     std::array<DcBlocker, 2> dc;
-    std::array<Oversampler8x, 2> clipOs;
+    StereoOversampler clipOs;
     std::array<DelayLine, 2> clipBypassDelay;
     double clipRedMax = 1.0;
     std::array<DelayLine, 2> listenDelay;
@@ -1341,6 +1392,9 @@ private:
     Dither dither;
     LoudnessMeter loud;
     TruePeakDetector outTp[2];
+    double tpMaxBlock = 0.0;
+    double cachedTargets[kNumSmooth] {};
+    bool targetsDirty = true;
     std::array<DelayLine, 2> dryDelay;
     std::array<Biquad, 8> kw;
     double eDry = 0.0, eWet = 0.0, matchGain = 1.0, matchCoef = 0.9999, matchSmooth = 0.999;
