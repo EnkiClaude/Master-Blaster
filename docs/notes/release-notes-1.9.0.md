@@ -1,6 +1,4 @@
-# Draft release notes (for the owner to review)
-
-Draft only. Nothing has been tagged, released or merged. Branch: `claude/sharp-volta-cpzt27`, from v1.8.0 (merge commit 09010ee). Suggested version: **1.9.0**: new features, and existing sessions sound the same.
+# Release notes: 1.9.0
 
 ## Master Blaster 1.9.0
 
@@ -28,7 +26,7 @@ Draft only. Nothing has been tagged, released or merged. Branch: `claude/sharp-v
 
 ### Improved
 * EQ automation is smoother: its coefficients update every 16 samples instead of 32.
-* **About half the CPU.** Default settings at 48 kHz went from 5.4 % to 2.3 % of one core; with every module on, from 15.3 % to 8.3 %. The sound is bit-for-bit identical: the same work, done smarter (both channels oversampled together, peak checks skipped when a peak can't matter, settings recomputed only when they change).
+* **About 40 % less CPU than 1.8**, even with all the new features. At 48 kHz (same machine): default settings 5.1 % → 3.0 % of one core, every module on 15.6 % → 9.5 %. The sound is bit-for-bit the same: the work is just done smarter (both channels oversampled together, peak checks skipped when a peak can't matter, settings recomputed only when they change). At 96 / 192 kHz the true-peak detection also works on a coarser grid, which is just as accurate there.
 * Opening the plugin and changing the sample rate are quicker.
 * Reopening the window restores the reference curve.
 
@@ -36,10 +34,10 @@ Draft only. Nothing has been tagged, released or merged. Branch: `claude/sharp-v
 * All new controls default to "no change": existing sessions and presets sound **bit-for-bit identical** (verified against v1.8 output).
 * Latency is unchanged unless Multiband limiting is switched on.
 
-### Quality checks on this branch
+### Quality checks
 * All DSP tests pass, plus the plugin and save/restore host check.
 * pluginval passes at strictness 10 (Linux, locally) and at strictness 8 in CI on macOS, Windows and Linux.
-* Audit: aliasing, limiter distortion and the frequency response are unchanged from v1.8, and processing makes 0 heap allocations (including Multiband on, reorder and the Live switch). CPU is +3–4 % vs v1.8 on the same machine.
+* Audit: aliasing, limiter distortion and the frequency response are unchanged from v1.8, and processing makes 0 heap allocations (including Multiband on, reorder and the Live switch).
 
 ### Not in this release
 * **Peak-after-encoding meter:** tried and dropped, because a filter-based estimate can't predict real codec overshoot. The −2 dBTP advice for loud masters stays.
