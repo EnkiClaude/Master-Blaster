@@ -18,10 +18,16 @@
 #include "Filters.h"
 #include "Oversampling.h"
 #include "Dynamics.h"
+#include "MultibandLimiter.h"
+#include "LowEnd.h"
 #include "Loudness.h"
 #include "MatchEq.h"
 #include <array>
 #include <memory>
+#include <mutex>
+#include <cstring>
+#include <type_traits>
+#include <vector>
 
 namespace mb
 {
@@ -54,6 +60,7 @@ struct ChainParams
 
     bool eqOn = true;
     bool lowCutOn = true;     double lowCutHz = 25.0;
+    int lowCutSlope = 0;      // 0 = 24 dB/oct (Butterworth), 1 = 12 dB/oct (less low-end phase shift)
     double lowShelfHz = 90.0,  lowShelfDb = 0.0;
     double lowMidHz = 300.0,   lowMidDb = 0.0,  lowMidQ = 0.7;
     double highMidHz = 3000.0, highMidDb = 0.0, highMidQ = 0.7;
@@ -84,6 +91,8 @@ struct ChainParams
     double dynAttackMs = 5.0, dynReleaseMs = 120.0;
     std::array<int, 2> dynMode { 0, 0 };          // per band: 0 stereo, 1 mid only, 2 side only
     std::array<bool, 2> dynBelow { false, false }; // per band: false = cut above threshold, true = boost below (by |range|)
+    std::array<int, 2> dynShape { 0, 0 };          // per band: DynamicBand::Shape (bell, low shelf, high shelf)
+    std::array<double, 2> dynDetectOct { 0.0, 0.0 }; // per band: detector frequency offset in octaves (0 = the band itself)
 
     bool compOn = true;
     double compThreshDb = -18.0, compRatio = 2.0, compAttackMs = 30.0, compReleaseMs = 250.0;
@@ -97,17 +106,72 @@ struct ChainParams
     bool clipOn = false;
     double clipLevelDb = 0.0;  // clip threshold relative to the limiter ceiling
     double clipSoftness = 0.5; // 0 = hard clip, 1 = widest knee
+    int clipCurve = 0;         // knee shape: 0 smooth (tanh), 1 firm (cubic), 2 warm (arctan)
+    double clipAsym = 0.0;     // 0..1: the negative half clips earlier (up to 6 dB), adding even harmonics
 
     bool limOn = true;
     double limGainDb = 0.0, limCeilingDb = -1.0, limReleaseMs = 80.0, lookaheadMs = 2.0;
     bool autoRelease = true, truePeak = true;
     int limStyle = 0;           // TruePeakLimiter::Style (the plugin's default for new instances is Clean)
     double limLink = 1.0, limTransients = 0.0;
+    bool limMbOn = false;       // multiband pre-limiting (adds its lookahead to the latency while on)
+    double limMbAmount = 0.75;  // 0..1
 
     int dither = 0; // Dither::Mode
     int compare = 0; // 0 processed, 1 level-matched bypass, 2 delta (processed minus level-matched dry)
     int monitor = 0; // 0 stereo, 1 mono (L+R)/2, 2 side only (L-R)/2 on both speakers
     double previewGainDb = 0.0; // streaming preview: monitoring-only output gain (0 = off, bit-exact)
+    // Band audition (monitoring only): hear just the region an EQ band works on while
+    // its frequency knob is dragged. 0 Hz = off. Kind: 0 bell (band-pass from Q), 1 below
+    // (low shelf), 2 above (high shelf).
+    double auditionHz = 0.0, auditionQ = 0.7071;
+    int auditionKind = 0;
+};
+
+// One half of the clipper's curve (input a >= 0): linear up to k0, then a knee
+// that approaches the threshold t. G is its exact antiderivative, for ADAA.
+struct ClipSide
+{
+    double t, k0, span;
+    int curve;
+    bool hard;
+
+    static ClipSide make (double t, double soft, int curve) noexcept
+    {
+        ClipSide c;
+        c.t = t; c.k0 = t * (1.0 - 0.5 * soft);
+        c.span = std::max (t - c.k0, 1.0e-9);
+        c.hard = t - c.k0 < 1.0e-6;
+        c.curve = curve;
+        return c;
+    }
+    // Knee shapes on u = (a - k0) / span, each with slope 1 at u = 0 and approaching 1:
+    //   smooth: tanh(u);  firm: u - 4/27 u^3 up to u = 1.5, then exactly 1;  warm: 2/pi atan(pi/2 u).
+    inline double f (double a) const noexcept
+    {
+        if (a <= k0) return a;
+        if (hard) return t;
+        const double u = (a - k0) / span;
+        if (curve == 1) return u >= 1.5 ? t : k0 + span * (u - (4.0 / 27.0) * u * u * u);
+        if (curve == 2) return k0 + span * (2.0 / kPi) * std::atan (0.5 * kPi * u);
+        return k0 + span * std::tanh ((a - k0) / span);
+    }
+    inline double G (double a) const noexcept
+    {
+        if (a <= k0) return 0.5 * a * a;
+        const double base = 0.5 * k0 * k0;
+        if (hard) return base + t * (a - k0);
+        const double u = (a - k0) / span;
+        double h;
+        if (curve == 1) h = u >= 1.5 ? 0.9375 + (u - 1.5) : 0.5 * u * u - u * u * u * u / 27.0;
+        else if (curve == 2)
+        {
+            constexpr double c = 0.5 * kPi;
+            h = (2.0 / kPi) * (u * std::atan (c * u) - std::log1p (c * c * u * u) / (2.0 * c));
+        }
+        else h = u + std::log1p (std::exp (-2.0 * u)) - 0.69314718055994531; // log cosh(u), overflow-safe
+        return base + k0 * (a - k0) + span * span * h;
+    }
 };
 
 struct ChainMeters
@@ -120,6 +184,14 @@ struct ChainMeters
     double momentary = -150.0, shortTerm = -150.0, integrated = -150.0, loudnessRange = 0.0;
     double momentaryMax = -150.0, shortTermMax = -150.0, measuredSeconds = 0.0;
     double correlation = 1.0;
+    // Over the last 3 s: true peak minus short-term loudness (PSR) and true peak
+    // minus RMS (crest factor). psrMin is the lowest PSR since the last reset.
+    double psr = 0.0, psrMin = 0.0, crest = 0.0;
+    bool psrValid = false;
+    // Low-end balance (dB vs the energy above 200 Hz, ~3 s): sub 20-60 Hz and upper bass 60-200 Hz.
+    double lowSubDb = 0.0, lowUpperDb = 0.0;
+    std::array<double, 3> limBandGrDb {}; // multiband limiting: reduction per band (0 when off)
+    bool lowValid = false;
     long long loudnessBlocks = 0; // 100 ms sub-blocks measured so far (for the history graph)
 };
 
@@ -127,7 +199,9 @@ class MasterChain
 {
 public:
     static constexpr double kMaxLookaheadMs = 10.0;
-    static constexpr int kChunk = 32; // coefficient update granularity
+    // Coefficient update granularity. 16 samples keeps the stepping products of a moving
+    // EQ below -78 dBc (32 gave -67 dBc) for about 2 % more CPU while parameters move.
+    static constexpr int kChunk = 16;
     static constexpr double kWidthXoLowHz = 250.0, kWidthXoHighHz = 4000.0; // per-band width crossovers
 
     explicit MasterChain (bool secondaryChain = false) : secondary (secondaryChain)
@@ -139,9 +213,10 @@ public:
     void prepare (double sr)
     {
         fs = sr;
+        targetsDirty = true;
         // Oversampling factor for this rate (8x / 4x / 2x) and its measured delay.
         osStages = Oversampler8x::stagesFor (sr);
-        for (auto* set : { &os, &clipOs }) for (auto& o : *set) o.setStages (osStages);
+        os.setStages (osStages); clipOs.setStages (osStages);
         satLatency = measureOversamplerDelay (osStages, sr);
         if (second) second->prepare (sr);
         for (auto& s : smooth) s.prepare (sr / kChunk, 20.0);
@@ -153,6 +228,11 @@ public:
         currentLookahead = currentLive ? kLiveLookaheadMs : params.lookaheadMs;
         limiter.setLive (currentLive);
         limiter.setLookahead (currentLookahead);
+        mbLimiter.prepare (sr, kMaxLookaheadMs);
+        for (auto& d : outTp) d.setStride (TruePeakDetector::strideFor (sr));
+        lowEnd.prepare (sr);
+        mbLimiter.setLookahead (currentLookahead);
+        currentMb = mbWanted();
         loud.prepare (sr);
         for (auto& d : satBypassDelay) d.prepare (satLatency + 1);
         for (auto& d : clipBypassDelay) d.prepare (satLatency + 1);
@@ -160,7 +240,8 @@ public:
         applyOsLatency();
         for (auto& d : dc) d.setup (2.0, sr);
         for (auto& d : dcFilter) d.setup (3.0, sr);
-        const int maxLatency = 4 * satLatency + TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr) + 4;
+        for (auto& d : clipDc) d.setup (5.0, sr);
+        const int maxLatency = 4 * satLatency + 2 * (TruePeakDetector::kDelay + (int) std::ceil (kMaxLookaheadMs * 0.001 * sr)) + 4;
         for (auto& d : dryDelay) { d.prepare (maxLatency); d.setDelay (getLatencySamples()); }
         setupKWeighting (sr);
         autoMakeupCoef = msToCoef (2500.0, sr);
@@ -168,7 +249,9 @@ public:
         adoptOrder();
         matchCoef = msToCoef (3000.0, sr);
         corrDecay = msToCoef (300.0, sr);
+        psrBucketLen = std::max (1, (int) std::lround (0.1 * sr));
         previewCoef = msToCoef (100.0, sr);
+        auditionStep = 1.0 / (0.02 * sr); // 20 ms linear fade
         wXo[0].setup (kWidthXoLowHz, sr); wXo[1].setup (kWidthXoHighHz, sr);
         wXoAp.setup (kWidthXoHighHz, sr);
         wMidAp[0].setup (kWidthXoLowHz, sr); wMidAp[1].setup (kWidthXoHighHz, sr);
@@ -182,9 +265,11 @@ public:
 
     void reset()
     {
+        resetPsr();
         if (second) second->reset();
         for (auto& d : listenDelay) d.reset();
         listenL = listenR = 0.0;
+        auditionMix = 0.0; for (auto& x : auditionHp) x.reset(); for (auto& x : auditionLp) x.reset();
         for (auto& ch : lowCut) for (auto& f : ch) f.reset();
         for (auto& ch : eq) for (auto& f : ch) f.reset();
         for (auto& ch : matchEq) for (auto& f : ch) f.reset();
@@ -198,19 +283,24 @@ public:
         for (auto& set : bandComp) for (auto& c : set) c.reset();
         for (auto& b : dynBand) b.reset();
         for (auto& b : dynBandMS) b.reset();
+        for (auto& b : dynSc) b.reset();
+        for (auto& b : dynScMS) b.reset();
         for (auto& set : dynComp) for (auto& c : set) c.reset();
         glue.reset();
         for (auto& f : scHpf) f.reset();
-        for (auto& o : os) o.reset();
+        os.reset();
         for (auto& d : satBypassDelay) d.reset();
         for (auto& d : clipBypassDelay) d.reset();
-        for (auto& o : clipOs) o.reset();
+        clipOs.reset();
         for (auto& d : dc) d.reset();
         for (auto& d : dryDelay) d.reset();
         for (auto& d : dcFilter) d.reset();
         adaaPrev = {}; adaaPrevF = {};
+        for (auto& d : clipDc) d.reset();
         for (auto& k : kw) k.reset();
         limiter.reset();
+        mbLimiter.reset();
+        lowEnd.reset();
         dither.reset();
         loud.resetAll();
         outTp[0].reset(); outTp[1].reset();
@@ -226,9 +316,16 @@ public:
     // copy2: settings of the second copies (only their effect fields are used).
     void setParams (const ChainParams& p, const ChainParams* copy2 = nullptr) noexcept
     {
-        params = p;
-        params.orderCount = std::clamp (params.orderCount, 0, (int) kMaxSlots);
+        // The host side calls this every block, usually with unchanged settings: only a real
+        // change marks the cached targets stale. (A byte compare can only err towards
+        // "changed", e.g. -0.0 vs 0.0, which just recomputes.)
+        static_assert (std::is_trivially_copyable_v<ChainParams>, "ChainParams is compared bytewise");
+        ChainParams next = p;
+        next.orderCount = std::clamp (next.orderCount, 0, (int) kMaxSlots);
+        if (std::memcmp (&next, &params, sizeof (ChainParams)) != 0) targetsDirty = true;
+        params = next;
         previewTarget = p.previewGainDb == 0.0 ? 1.0 : dbToGain (std::clamp (p.previewGainDb, -40.0, 20.0));
+        setupAudition();
         if (second)
         {
             ChainParams q = copy2 != nullptr ? *copy2 : ChainParams();
@@ -239,6 +336,7 @@ public:
             // Shared, chain-wide settings the second copies need (the clipper's threshold follows the drive and ceiling).
             q.limGainDb = p.limGainDb; q.limCeilingDb = p.limCeilingDb; q.limOn = p.limOn;
             q.liveMode = p.liveMode; q.listen = -1; q.compare = 0; q.monitor = 0; q.previewGainDb = 0.0;
+            if (std::memcmp (&q, &second->params, sizeof (ChainParams)) != 0) second->targetsDirty = true;
             second->params = q; // its order is adopted together with ours (see adoptOrder)
         }
         if (! sameOrder()) orderPending = true;
@@ -250,7 +348,8 @@ public:
     // delay, so the total never depends on which effects are in the chain.
     int getLatencySamples() const noexcept
     {
-        return 2 * osLatency() + (second ? 2 * second->osLatency() : 0) + limiter.getLatency();
+        return 2 * osLatency() + (second ? 2 * second->osLatency() : 0) + limiter.getLatency()
+               + (currentMb ? mbLimiter.getLatency() : 0);
     }
 
     // Returns true when the latency changed (new lookahead), so the host must be told.
@@ -258,11 +357,13 @@ public:
     bool applyLookaheadIfChanged()
     {
         const double look = params.liveMode ? kLiveLookaheadMs : params.lookaheadMs;
-        if (look == currentLookahead && params.liveMode == currentLive) return false;
+        if (look == currentLookahead && params.liveMode == currentLive && mbWanted() == currentMb) return false;
         currentLookahead = look;
         currentLive = params.liveMode;
         limiter.setLive (currentLive);
         limiter.setLookahead (currentLookahead);
+        mbLimiter.setLookahead (currentLookahead); // also resets it
+        currentMb = mbWanted();
         applyOsLatency();
         if (second) { second->currentLive = currentLive; second->applyOsLatency(); }
         for (auto& d : dryDelay) { d.setDelay (getLatencySamples()); d.reset(); }
@@ -271,7 +372,7 @@ public:
 
     static constexpr double kLiveLookaheadMs = 0.5;
 
-    void resetLoudness() { loud.resetIntegrated(); meters.truePeakMaxDb = -150.0; }
+    void resetLoudness() { loud.resetIntegrated(); meters.truePeakMaxDb = -150.0; resetPsr(); }
     int getOversamplerLatency() const noexcept { return satLatency; }
 
     const ChainMeters& getMeters() const noexcept { return meters; }
@@ -283,6 +384,7 @@ public:
         // The output true-peak meter is a max-hold, so it only needs to resolve peaks above the current maximum.
         const double tpHold = meters.truePeakMaxDb > -140.0 ? dbToGain (meters.truePeakMaxDb) * 0.999 : 0.0;
         outTp[0].setSkipBelow (tpHold); outTp[1].setSkipBelow (tpHold);
+        tpMaxBlock = 0.0;
         for (int start = 0; start < n; start += kChunk)
         {
             const int len = std::min (kChunk, n - start);
@@ -302,6 +404,7 @@ public:
                 outPeak = std::max (outPeak, std::max (std::abs (l), std::abs (r)));
             }
         }
+        meters.truePeakMaxDb = std::max (meters.truePeakMaxDb, gainToDb (tpMaxBlock));
         // Safety net: if anything inside still blew up, start clean and output silence.
         bool finite = true;
         for (int i = 0; i < n; ++i) finite &= std::isfinite (L[i]) && std::isfinite (R[i]);
@@ -314,6 +417,10 @@ public:
         meters.inPeakDb = gainToDb (inPeak);
         meters.outPeakDb = gainToDb (outPeak);
         meters.limGrDb = limiter.getReductionDb();
+        for (int b = 0; b < 3; ++b) meters.limBandGrDb[(size_t) b] = currentMb ? mbLimiter.getBandReductionDb (b) : 0.0;
+        meters.lowValid = lowEnd.valid();
+        meters.lowSubDb = lowEnd.subDb();
+        meters.lowUpperDb = lowEnd.upperDb();
         moduleMeters (meters);
         if (second)
         {
@@ -342,6 +449,11 @@ private:
     bool secondary = false;
     std::unique_ptr<MasterChain> second;     // the second copies of the effects
     bool currentLive = false;
+    // Multiband limiting runs when switched on with the limiter on, except in Live mode (it needs lookahead).
+    bool currentMb = false;
+    bool mbWanted() const noexcept { return params.limMbOn && params.limOn && ! params.liveMode; }
+    MultibandLimiter mbLimiter;
+    LowEndMeter lowEnd;
     int osLatency() const noexcept { return currentLive ? 0 : satLatency; }
     void applyOsLatency() noexcept
     {
@@ -373,7 +485,7 @@ private:
     {
         kInGain, kLsHz, kLsDb, kLmHz, kLmDb, kLmQ, kHmHz, kHmDb, kHmQ, kHsHz, kHsDb, kLcHz,
         kWidth, kMonoHz, kXlo, kXhi, kBg0, kBg1, kBg2, kMakeup, kCompMix, kSatDrive, kSatWarm, kSatMix,
-        kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kWetClip,
+        kLimGain, kDyn0Hz, kDyn1Hz, kDyn0Q, kDyn1Q, kClipLevel, kClipSoft, kClipAsym, kWetClip,
         kWetEq, kWetLowCut, kWetStereo, kWetMono, kWetMb, kWetDyn, kWetComp, kWetSat, kWetAutoMakeup,
         kEqSt, kEqMid, kEqSide, kMbSt, kMbMid, kMbSide, kCmpOff, kCmpByp, kCmpDelta, kMonSt, kMonMono, kMonSide,
         kWetMatch, kListen, kWetDc, kWBand0, kWBand1, kWBand2, kWetBandW,
@@ -386,6 +498,35 @@ private:
     // Moves every smoother one chunk forward and recomputes filter coefficients.
     void updateCoefficients (bool snap) noexcept
     {
+        // The targets (and the dynamics settings) only change when the parameters, the sample
+        // rate or the active order do, so they are recomputed only then, not every chunk.
+        if (targetsDirty || snap)
+        {
+            targetsDirty = false;
+            computeTargets();
+            setDynamicsParams();
+        }
+        const double* targets = cachedTargets;
+        bool anyChange = snap;
+        for (int i = 0; i < kNumSmooth; ++i)
+        {
+            auto& s = smooth[(size_t) i];
+            if (snap) s.reset (targets[i]);
+            else
+            {
+                const double before = s.value();
+                s.setTarget (targets[i]);
+                if (s.isSmoothing()) s.advance (1);
+                anyChange |= before != s.value();
+            }
+        }
+        updateActivity (snap);
+        if (! anyChange && coeffsValid) return;
+        updateFilters();
+    }
+
+    void computeTargets() noexcept
+    {
         const auto& p = params;
         auto oneHot = [] (int sel, int idx) { return sel == idx ? 1.0 : 0.0; };
         const double targets[kNumSmooth] = {
@@ -395,7 +536,7 @@ private:
             dbToGain (p.bandGainDb[0]), dbToGain (p.bandGainDb[1]), dbToGain (p.bandGainDb[2]),
             dbToGain (p.compMakeupDb), p.compMix, dbToGain (p.satDriveDb), p.satWarmth, p.satMix,
             dbToGain (p.limGainDb), std::log (p.dynHz[0]), std::log (p.dynHz[1]), p.dynQ[0], p.dynQ[1],
-            dbToGain (p.limCeilingDb + p.clipLevelDb), p.clipSoftness, on (modClip, p.clipOn),
+            dbToGain (p.limCeilingDb + p.clipLevelDb), p.clipSoftness, p.clipAsym, on (modClip, p.clipOn),
             on (modEq, p.eqOn), on (modEq, p.eqOn && p.lowCutOn), on (modStereo, p.stereoOn),
             on (modStereo, p.stereoOn && p.monoBassOn), on (modMulti, p.mbOn), on (modDynEq, p.dynOn), on (modGlue, p.compOn),
             on (modSat, p.satOn), on (modGlue, p.compOn && p.compAutoMakeup),
@@ -416,28 +557,27 @@ private:
             p.matchGainsDb[9] * p.matchAmount
         };
         static_assert (MatchEq::kBands == 10, "update the match targets above");
-        bool anyChange = snap;
-        for (int i = 0; i < kNumSmooth; ++i)
-        {
-            auto& s = smooth[(size_t) i];
-            if (snap) s.reset (targets[i]);
-            else
-            {
-                const double before = s.value();
-                s.setTarget (targets[i]);
-                if (s.isSmoothing()) s.advance (1);
-                anyChange |= before != s.value();
-            }
-        }
-        setDynamicsParams();
-        updateActivity (snap);
-        if (! anyChange && coeffsValid) return;
+        std::copy (targets, targets + kNumSmooth, cachedTargets);
+    }
+
+    void updateFilters() noexcept
+    {
         coeffsValid = true;
 
+        if (params.lowCutSlope != lowCutSlopeApplied)
+        {
+            for (auto& ch : lowCut) for (auto& f : ch) f.reset(); // the other topology's state is stale
+            lowCutSlopeApplied = params.lowCutSlope;
+        }
         for (auto& ch : lowCut)
         {
-            ch[0].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 0.54119610014619698, 0.0, fs);
-            ch[1].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 1.3065629648763766, 0.0, fs);
+            if (params.lowCutSlope == 1)
+                ch[0].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 0.70710678118654752, 0.0, fs);
+            else
+            {
+                ch[0].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 0.54119610014619698, 0.0, fs);
+                ch[1].setup (Svf::Type::highpass, std::exp (v (kLcHz)), 1.3065629648763766, 0.0, fs);
+            }
         }
         using T = MatchedBiquad::Type;
         for (auto& ch : eq)
@@ -460,8 +600,13 @@ private:
         for (auto& ch : msAp) { ch[0].setup (xl, fs); ch[1].setup (xh, fs); }
         for (int b = 0; b < 2; ++b)
         {
-            dynBand[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs);
-            dynBandMS[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs);
+            const int shape = std::clamp (params.dynShape[(size_t) b], 0, 2);
+            dynBand[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs, shape);
+            dynBandMS[(size_t) b].setup (std::exp (v (kDyn0Hz + b)), v (kDyn0Q + b), fs, shape);
+            // Separate detector: the same shape at an offset frequency (only used when the offset is not 0).
+            const double scHz = std::exp (v (kDyn0Hz + b)) * std::exp2 (std::clamp (params.dynDetectOct[(size_t) b], -3.0, 3.0));
+            dynSc[(size_t) b].setup (scHz, v (kDyn0Q + b), fs, shape);
+            dynScMS[(size_t) b].setup (scHz, v (kDyn0Q + b), fs, shape);
         }
         for (auto& f : scHpf) f.setup (Svf::Type::highpass, std::max (10.0, params.compScHpfHz), 0.7071, 0.0, fs);
     }
@@ -484,7 +629,8 @@ private:
         glue.setParams (p.compThreshDb, p.compRatio, p.compKneeDb, p.compAttackMs, p.compReleaseMs, 5.0, p.compAutoRelease, p.compStyle);
         limiter.setParams (p.limOn ? p.limCeilingDb : 60.0, p.limReleaseMs, p.autoRelease, p.truePeak);
         limiter.setCharacter (p.limStyle, p.limLink, p.limTransients);
-        dither.setMode (p.dither);
+        mbLimiter.setParams (p.limCeilingDb, p.limMbAmount, p.limReleaseMs, p.autoRelease, p.limLink);
+        dither.setMode (p.dither, fs);
     }
 
     // A module (or a mode's copy of it) only runs while it is audible: on, or
@@ -516,18 +662,18 @@ private:
                                                          for (auto& c : bandComp[1]) c.reset(); });
         upd (act.mbS, mbOn && live (kMbSide), [this] { for (auto& f : xo[3]) f.reset(); xoAp[3].reset(); for (auto& a : msAp[0]) a.reset();
                                                           for (auto& c : bandComp[2]) c.reset(); });
-        upd (act.dyn, live (kWetDyn), [this] { for (auto& b : dynBand) b.reset(); for (auto& c : dynComp) c[0].reset(); });
+        upd (act.dyn, live (kWetDyn), [this] { for (auto& b : dynBand) b.reset(); for (auto& b : dynSc) b.reset(); for (auto& c : dynComp) c[0].reset(); });
         for (size_t b = 0; b < 2; ++b)
         {
             // Each band's Stereo / Mid / Side path runs only while its weight is non-zero.
-            upd (act.dynM[b][0], act.dyn && live (kDynMode0 + 3 * (int) b), [this, b] { dynBand[b].reset(); dynComp[b][0].reset(); });
+            upd (act.dynM[b][0], act.dyn && live (kDynMode0 + 3 * (int) b), [this, b] { dynBand[b].reset(); dynSc[b].reset(); dynComp[b][0].reset(); });
             for (int ms = 1; ms < 3; ++ms)
                 upd (act.dynM[b][(size_t) ms], act.dyn && live (kDynMode0 + 3 * (int) b + ms),
-                     [this, b, ms] { dynBandMS[b].resetChannel (ms - 1); dynComp[b][(size_t) ms].reset(); });
+                     [this, b, ms] { dynBandMS[b].resetChannel (ms - 1); dynScMS[b].resetChannel (ms - 1); dynComp[b][(size_t) ms].reset(); });
         }
         upd (act.glue, live (kWetComp), [this] { glue.reset(); for (auto& f : scHpf) f.reset(); autoMakeupDb = 0.0; });
-        upd (act.sat, live (kWetSat), [this] { for (auto& o : os) o.reset(); for (auto& d : dc) d.reset(); });
-        upd (act.clip, live (kWetClip), [this] { for (auto& o : clipOs) o.reset(); adaaPrev = {}; adaaPrevF = {}; });
+        upd (act.sat, live (kWetSat), [this] { os.reset(); for (auto& d : dc) d.reset(); });
+        upd (act.clip, live (kWetClip), [this] { clipOs.reset(); adaaPrev = {}; adaaPrevF = {}; for (auto& d : clipDc) d.reset(); });
     }
 
     struct Activity { bool match = false, lowCut = false, eqLR = false, eqM = false, eqS = false, mono = false, bandW = false, safe = false, mbLR = false, mbM = false, mbS = false,
@@ -558,6 +704,7 @@ private:
     // Switches to the requested order. Called with the output fully ducked (or before playback starts).
     void adoptOrder() noexcept
     {
+        targetsDirty = true; // the "on" flags depend on the active order
         activeCount = params.orderCount;
         for (int i = 0; i < kMaxSlots; ++i) activeOrder[(size_t) i] = params.order[(size_t) i];
         orderPending = false;
@@ -611,8 +758,16 @@ private:
         if (act.lowCut)
         {
             const double lc = v (kWetLowCut);
-            l = mix (l, lowCut[0][1].process (lowCut[0][0].process (l)), lc);
-            r = mix (r, lowCut[1][1].process (lowCut[1][0].process (r)), lc);
+            if (params.lowCutSlope == 1)
+            {
+                l = mix (l, lowCut[0][0].process (l), lc);
+                r = mix (r, lowCut[1][0].process (r), lc);
+            }
+            else
+            {
+                l = mix (l, lowCut[0][1].process (lowCut[0][0].process (l)), lc);
+                r = mix (r, lowCut[1][1].process (lowCut[1][0].process (r)), lc);
+            }
         }
         if (act.eqLR || act.eqM || act.eqS)
         {
@@ -788,11 +943,14 @@ private:
             for (size_t b = 0; b < 2; ++b)
             {
                 const auto& on = act.dynM[b];
+                const bool sc = params.dynDetectOct[b] != 0.0;
                 if (on[0] && ! on[1] && ! on[2])
                 {
                     // Stereo (the default): both channels, linked detector.
-                    const double bpl = dynBand[b].bandpass (0, dl), bpr = dynBand[b].bandpass (1, dr);
-                    const double g = dynGain (b, 0, std::max (std::abs (bpl), std::abs (bpr)));
+                    const double bpl = dynBand[b].part (0, dl), bpr = dynBand[b].part (1, dr);
+                    const double det = sc ? std::max (std::abs (dynSc[b].part (0, dl)), std::abs (dynSc[b].part (1, dr)))
+                                          : std::max (std::abs (bpl), std::abs (bpr));
+                    const double g = dynGain (b, 0, det);
                     dl += (g - 1.0) * bpl;
                     dr += (g - 1.0) * bpr;
                     continue;
@@ -803,23 +961,27 @@ private:
                 if (on[0])
                 {
                     const double w = v (kDynMode0 + 3 * (int) b);
-                    const double bpl = dynBand[b].bandpass (0, dl), bpr = dynBand[b].bandpass (1, dr);
-                    const double g = dynGain (b, 0, std::max (std::abs (bpl), std::abs (bpr)));
+                    const double bpl = dynBand[b].part (0, dl), bpr = dynBand[b].part (1, dr);
+                    const double det = sc ? std::max (std::abs (dynSc[b].part (0, dl)), std::abs (dynSc[b].part (1, dr)))
+                                          : std::max (std::abs (bpl), std::abs (bpr));
+                    const double g = dynGain (b, 0, det);
                     ol += w * (dl + (g - 1.0) * bpl); orr += w * (dr + (g - 1.0) * bpr); used += w;
                 }
                 const double m = 0.5 * (dl + dr), sd = 0.5 * (dl - dr);
                 if (on[1])
                 {
                     const double w = v (kDynMode0 + 3 * (int) b + 1);
-                    const double bp = dynBandMS[b].bandpass (0, m);
-                    const double m2 = m + (dynGain (b, 1, std::abs (bp)) - 1.0) * bp;
+                    const double bp = dynBandMS[b].part (0, m);
+                    const double det = sc ? std::abs (dynScMS[b].part (0, m)) : std::abs (bp);
+                    const double m2 = m + (dynGain (b, 1, det) - 1.0) * bp;
                     ol += w * (m2 + sd); orr += w * (m2 - sd); used += w;
                 }
                 if (on[2])
                 {
                     const double w = v (kDynMode0 + 3 * (int) b + 2);
-                    const double bp = dynBandMS[b].bandpass (1, sd);
-                    const double s2 = sd + (dynGain (b, 2, std::abs (bp)) - 1.0) * bp;
+                    const double bp = dynBandMS[b].part (1, sd);
+                    const double det = sc ? std::abs (dynScMS[b].part (1, sd)) : std::abs (bp);
+                    const double s2 = sd + (dynGain (b, 2, det) - 1.0) * bp;
                     ol += w * (m + s2); orr += w * (m - s2); used += w;
                 }
                 dl = ol + (1.0 - used) * dl; dr = orr + (1.0 - used) * dr;
@@ -867,8 +1029,11 @@ private:
                 const double tb = std::tanh (b);
                 const double norm = 1.0 / (d * (1.0 - tb * tb));
                 auto shaper = [=] (double x) { return x + ((std::tanh (d * x + b) - tb) * norm - x) * m; };
-                const double sl = dc[0].process (currentLive ? shaper (l) : os[0].process (l, shaper));
-                const double sr = dc[1].process (currentLive ? shaper (r) : os[1].process (r, shaper));
+                double ol = l, orr = r;
+                if (currentLive) { ol = shaper (l); orr = shaper (r); }
+                else os.process (ol, orr, [&shaper] (double& a, double& b) { a = shaper (a); b = shaper (b); });
+                const double sl = dc[0].process (ol);
+                const double sr = dc[1].process (orr);
                 const double wet = v (kWetSat);
                 l = mix (bl, sl, wet); r = mix (br, sr, wet);
             }
@@ -893,27 +1058,15 @@ private:
                 // then applying drive equals clipping x*drive at t, so the standard order
                 // sounds exactly as it did when the clipper came after the drive.
                 const double t = v (kClipLevel) / v (kLimGain);
-                const double k0 = t * (1.0 - 0.5 * v (kClipSoft));
-                const double span = std::max (t - k0, 1.0e-9);
+                const double soft = v (kClipSoft);
+                const ClipSide pos = ClipSide::make (t, soft, params.clipCurve);
+                const double asym = v (kClipAsym);
+                const ClipSide neg = asym > 0.0 ? ClipSide::make (t * (1.0 - 0.5 * asym), soft, params.clipCurve) : pos;
+                const double k0 = std::min (pos.k0, neg.k0);
                 double red = 1.0;
-                const bool hard = t - k0 < 1.0e-6;
-                // The clipping curve f and its antiderivative F (even, so F(x) = G(|x|)).
-                auto curve = [t, k0, span, hard] (double x)
-                {
-                    const double a = std::abs (x);
-                    if (a <= k0) return x;
-                    const double y = hard ? t : k0 + span * std::tanh ((a - k0) / span);
-                    return x < 0.0 ? -y : y;
-                };
-                auto antideriv = [k0, span, hard, t] (double x)
-                {
-                    const double a = std::abs (x);
-                    if (a <= k0) return 0.5 * a * a;
-                    const double base = 0.5 * k0 * k0;
-                    if (hard) return base + t * (a - k0);
-                    const double u = (a - k0) / span; // log cosh(u), overflow-safe
-                    return base + k0 * (a - k0) + span * span * (u + std::log1p (std::exp (-2.0 * u)) - 0.69314718055994531);
-                };
+                // The clipping curve f and its antiderivative F(x) = integral of f from 0 to x.
+                auto curve = [&pos, &neg] (double x) { return x < 0.0 ? -neg.f (-x) : pos.f (x); };
+                auto antideriv = [&pos, &neg] (double x) { return x < 0.0 ? neg.G (-x) : pos.G (x); };
                 auto clipperFor = [&] (double& prev, double& prevF)
                 {
                     return [&] (double x)
@@ -934,8 +1087,21 @@ private:
                 };
                 auto clipL = clipperFor (adaaPrev[0], adaaPrevF[0]);
                 auto clipR = clipperFor (adaaPrev[1], adaaPrevF[1]);
-                const double cl = currentLive ? curve (l) : clipOs[0].process (l, clipL);
-                const double cr = currentLive ? curve (r) : clipOs[1].process (r, clipR);
+                double cl = l, cr = r;
+                if (currentLive) { cl = curve (l); cr = curve (r); }
+                else clipOs.process (cl, cr, [&clipL, &clipR] (double& a, double& b) { a = clipL (a); b = clipR (b); });
+                {
+                    // An asymmetric clip leaves a DC offset (the DC filter is before the drive,
+                    // so it cannot catch it). High-pass what the clipper removed, at 5 Hz, and
+                    // fade this in with the asymmetry so the symmetric clipper is unchanged.
+                    const double dl = cl - l, dr = cr - r;
+                    const double hl = clipDc[0].process (dl), hr = clipDc[1].process (dr);
+                    if (asym > 0.0)
+                    {
+                        const double fade = std::min (1.0, asym * 20.0);
+                        cl -= fade * (dl - hl); cr -= fade * (dr - hr);
+                    }
+                }
                 if (currentLive) { red = std::max ({ red, std::abs (l) / std::max (std::abs (cl), 1e-12), std::abs (r) / std::max (std::abs (cr), 1e-12) }); }
                 clipRedMax = std::max (clipRedMax, red);
                 const double wet = v (kWetClip);
@@ -1022,7 +1188,9 @@ private:
         l *= lg; r *= lg;
 
 
-        // Limiter
+        // Limiter (with the optional multiband stage in front: it decides which band gives way;
+        // the true-peak limiter after it still guarantees the ceiling)
+        if (currentMb) mbLimiter.process (l, r);
         limiter.process (l, r);
         if (params.limOn)
         {
@@ -1035,7 +1203,9 @@ private:
         // Metering of the processed signal (before compare and dither)
         loud.process (l, r);
         const double tp = std::max (outTp[0].process (l), outTp[1].process (r));
-        meters.truePeakMaxDb = std::max (meters.truePeakMaxDb, gainToDb (tp));
+        tpMaxBlock = std::max (tpMaxBlock, tp); // converted to dB once per block (identical: the conversion is monotonic)
+        updatePsr (tp, l, r);
+        lowEnd.process (l, r);
         corrXY = corrXY * corrDecay + l * r;
         corrXX = corrXX * corrDecay + l * l;
         corrYY = corrYY * corrDecay + r * r;
@@ -1093,6 +1263,19 @@ private:
         }
         if (previewGain != 1.0) { l *= previewGain; r *= previewGain; }
 
+        // Band audition: a 20 ms linear fade that ends exactly on 0 or 1, skipped
+        // entirely when off (bit-exact).
+        if (auditionMix != auditionTarget)
+            auditionMix = auditionTarget > auditionMix ? std::min (auditionTarget, auditionMix + auditionStep)
+                                                       : std::max (auditionTarget, auditionMix - auditionStep);
+        if (auditionMix > 0.0)
+        {
+            double al = l, ar = r;
+            if (auditionUseHp) { al = auditionHp[0].process (al); ar = auditionHp[1].process (ar); }
+            if (auditionUseLp) { al = auditionLp[0].process (al); ar = auditionLp[1].process (ar); }
+            l = mix (l, al, auditionMix); r = mix (r, ar, auditionMix);
+        }
+
         // Dither
         l = dither.process (l, 0); r = dither.process (r, 1);
     }
@@ -1132,7 +1315,21 @@ private:
     static inline double dbToGainFast (double db) noexcept { return std::exp (db * 0.11512925464970229); }
 
     // Measures the oversampler's phase delay at 1 kHz (48 kHz reference) and rounds it to whole samples.
+    // The result depends only on (stages, sampleRate), so it is measured once per pair and
+    // remembered: creating a chain or changing the rate then costs almost nothing.
+    // Never called on the audio thread.
     static int measureOversamplerDelay (int stages = 3, double sampleRate = 48000.0)
+    {
+        static std::mutex lock;
+        static std::vector<std::pair<std::pair<int, double>, int>> known;
+        std::lock_guard<std::mutex> g (lock);
+        for (const auto& k : known)
+            if (k.first.first == stages && k.first.second == sampleRate) return k.second;
+        const int d = measureOversamplerDelayUncached (stages, sampleRate);
+        known.push_back ({ { stages, sampleRate }, d });
+        return d;
+    }
+    static int measureOversamplerDelayUncached (int stages, double sampleRate)
     {
         Oversampler8x o;
         o.setStages (stages);
@@ -1155,6 +1352,7 @@ private:
     bool coeffsValid = false;
 
     std::array<std::array<Svf, 2>, 2> lowCut;
+    int lowCutSlopeApplied = 0;
     std::array<std::array<MatchedBiquad, 4>, 4> eq;       // channels L, R, M, S
     std::array<std::array<MatchedBiquad, MatchEq::kBands>, 2> matchEq;
     LR4Crossover monoBassXo;
@@ -1171,20 +1369,22 @@ private:
     std::array<std::array<Compressor, 3>, 3> bandComp;     // [stereo, mid, side][band]
     std::array<DynamicBand, 2> dynBand;
     std::array<DynamicBand, 2> dynBandMS;                  // the same bands on M (channel 0) and S (channel 1)
+    std::array<DynamicBand, 2> dynSc, dynScMS;             // detector filters when a band listens at another frequency
     std::array<std::array<Compressor, 3>, 2> dynComp;      // [band][stereo, mid, side]
     std::array<double, 2> dynFloor { 0.5, 0.5 };
     Compressor glue;
     std::array<Svf, 2> scHpf;
-    std::array<Oversampler8x, 2> os;
+    StereoOversampler os;
     int osStages = 3;
     std::array<DelayLine, 2> satBypassDelay;
     std::array<DcBlocker, 2> dc;
-    std::array<Oversampler8x, 2> clipOs;
+    StereoOversampler clipOs;
     std::array<DelayLine, 2> clipBypassDelay;
     double clipRedMax = 1.0;
     std::array<DelayLine, 2> listenDelay;
     std::array<double, 2> adaaPrev {}, adaaPrevF {};  // previous oversampled clipper input and F(input) (ADAA state)
     std::array<DcBlocker, 2> dcFilter;   // optional DC removal before the drive
+    std::array<DcBlocker, 2> clipDc;     // removes the offset an asymmetric clip creates
     double listenL = 0.0, listenR = 0.0;
     int satLatency = 0;
     TruePeakLimiter limiter;
@@ -1192,13 +1392,76 @@ private:
     Dither dither;
     LoudnessMeter loud;
     TruePeakDetector outTp[2];
+    double tpMaxBlock = 0.0;
+    double cachedTargets[kNumSmooth] {};
+    bool targetsDirty = true;
     std::array<DelayLine, 2> dryDelay;
     std::array<Biquad, 8> kw;
     double eDry = 0.0, eWet = 0.0, matchGain = 1.0, matchCoef = 0.9999, matchSmooth = 0.999;
     double autoMakeupDb = 0.0, autoMakeupCoef = 0.9999;
     double corrXY = 0.0, corrXX = 1e-12, corrYY = 1e-12, corrDecay = 0.9995;
+
+    // PSR / crest factor: 30 buckets of 100 ms (peak and energy) make the 3 s window.
+    static constexpr int kPsrBuckets = 30;
+    std::array<double, kPsrBuckets> psrPeak {}, psrEnergy {};
+    int psrBucketLen = 4800, psrPos = 0, psrFilled = 0, psrN = 0;
+    double psrCurPeak = 0.0, psrCurEnergy = 0.0;
+
+    void resetPsr() noexcept
+    {
+        psrPeak.fill (0.0); psrEnergy.fill (0.0);
+        psrPos = psrFilled = psrN = 0; psrCurPeak = psrCurEnergy = 0.0;
+        meters.psr = meters.psrMin = meters.crest = 0.0; meters.psrValid = false;
+    }
+
+    inline void updatePsr (double tp, double l, double r) noexcept
+    {
+        psrCurPeak = std::max (psrCurPeak, tp);
+        psrCurEnergy += 0.5 * (l * l + r * r);
+        if (++psrN < psrBucketLen) return;
+        psrPeak[(size_t) psrPos] = psrCurPeak; psrEnergy[(size_t) psrPos] = psrCurEnergy;
+        psrPos = (psrPos + 1) % kPsrBuckets;
+        psrFilled = std::min (psrFilled + 1, kPsrBuckets);
+        psrN = 0; psrCurPeak = psrCurEnergy = 0.0;
+        if (psrFilled < kPsrBuckets) return; // a full 3 s window, like the short-term loudness
+        double pk = 0.0, e = 0.0;
+        for (int i = 0; i < kPsrBuckets; ++i) { pk = std::max (pk, psrPeak[(size_t) i]); e += psrEnergy[(size_t) i]; }
+        const double st = loud.getShortTerm();
+        const double rms = std::sqrt (e / ((double) kPsrBuckets * psrBucketLen));
+        if (st < -60.0 || pk <= 0.0 || rms <= 0.0) return; // silence: keep the last values
+        const double pkDb = gainToDb (pk);
+        meters.psr = pkDb - st;
+        meters.crest = pkDb - gainToDb (rms);
+        meters.psrMin = meters.psrValid ? std::min (meters.psrMin, meters.psr) : meters.psr;
+        meters.psrValid = true;
+    }
     double cachedCeilDb = 1000.0, cachedCeil = 1.0;
     double previewGain = 1.0, previewTarget = 1.0, previewCoef = 0.999;
+
+    std::array<Svf, 2> auditionHp, auditionLp;
+    bool auditionUseHp = false, auditionUseLp = false;
+    double auditionMix = 0.0, auditionTarget = 0.0, auditionStep = 1.0 / 960.0;
+
+    void setupAudition() noexcept
+    {
+        const double f = params.auditionHz;
+        auditionTarget = f > 0.0 ? 1.0 : 0.0;
+        if (f <= 0.0) return; // keep the last filters for the fade-out
+        if (auditionMix == 0.0) { for (auto& x : auditionHp) x.reset(); for (auto& x : auditionLp) x.reset(); }
+        const double nyq = 0.45 * fs;
+        auditionUseHp = params.auditionKind != 1;
+        auditionUseLp = params.auditionKind != 2;
+        double lo = f, hi = f;
+        if (params.auditionKind == 0)
+        {
+            // A bell's bandwidth in octaves from its Q, kept between half an octave and 3 octaves.
+            const double q = std::max (0.1, params.auditionQ);
+            const double bw = std::clamp (2.0 * std::asinh (1.0 / (2.0 * q)) / std::log (2.0), 0.5, 3.0);
+            lo = f * std::pow (2.0, -0.5 * bw); hi = f * std::pow (2.0, 0.5 * bw);
+        }
+        for (auto& x : auditionHp) x.setup (Svf::Type::highpass, std::clamp (lo, 10.0, nyq), 0.7071, 0.0, fs);
+        for (auto& x : auditionLp) x.setup (Svf::Type::lowpass, std::clamp (hi, 20.0, nyq), 0.7071, 0.0, fs);
+    }
     ChainMeters meters;
 };
 } // namespace mb

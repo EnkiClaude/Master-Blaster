@@ -117,6 +117,29 @@ int main (int argc, char** argv)
         feed (50); // let the audio thread pick it up
     }
 
+    // Starting points: A Balanced (live settings), B Gentle, C Loud, D Warm
+    {
+        proc.setCurrentProgram (0);
+        setValue ("limGain", 5.0f);
+        std::vector<int> noSat;
+        for (int m : MasterBlasterProcessor::defaultChainOrder()) if (m != mb::modSat) noSat.push_back (m);
+        proc.setChainOrder (noSat);
+        proc.fillStartingPoints();
+        check (proc.getActiveSnapshot() == 0 && std::abs (value ("limGain") - 5.0f) < 0.01f, "starting points: A is active and keeps the live settings");
+        proc.selectSnapshot (1);
+        check (std::abs (value ("limGain") - 3.0f) < 0.01f && proc.snapshotLabel (1) == "Gentle", "starting points: B Gentle has 2 dB less drive");
+        proc.selectSnapshot (2);
+        check (std::abs (value ("limGain") - 7.0f) < 0.01f && value ("limMb") > 1.5f, "starting points: C Loud has 2 dB more drive and multiband limiting");
+        proc.selectSnapshot (3);
+        const auto o = proc.getChainOrder();
+        check (value ("satOn") > 0.5f && std::find (o.begin(), o.end(), (int) mb::modSat) != o.end(), "starting points: D Warm puts Saturate back in the chain and turns it on");
+        proc.selectSnapshot (0);
+        check (std::abs (value ("limGain") - 5.0f) < 0.01f && proc.getChainOrder() == noSat, "starting points: back to A restores settings and chain");
+        proc.selectSnapshot (1); // the save/restore check below expects B active
+        proc.setCurrentProgram (0);
+        feed (50);
+    }
+
     // Second copies, Listen, Live mode, loudness report
     {
         setValue ("lowMidDb_2", 4.0f);
@@ -186,11 +209,43 @@ int main (int argc, char** argv)
         proc.setCurrentProgram (0);
     }
 
+    // Reference playback: the output becomes the (loudness-matched) reference; the meters keep reading the master.
+    {
+        auto t = std::make_unique<mb::ReferenceTrack>();
+        t->sampleRate = 44100.0;
+        t->l.resize (44100 * 3);
+        for (size_t i = 0; i < t->l.size(); ++i) t->l[i] = 0.1f * std::sin (2.0f * 3.14159265f * 1000.0f * (float) i / 44100.0f);
+        t->r = t->l;
+        t->measureLoudness();
+        proc.setReference (std::move (t));
+        feed (100);
+        const float before = proc.meters.shortTerm.load();
+        proc.referenceOn = true;
+        feed (100);
+        // Goertzel at 1 kHz on the last block: nearly all of the output energy should be the reference tone.
+        double s1 = 0, s2 = 0, e = 0;
+        const double c = 2.0 * std::cos (2.0 * 3.14159265358979 * 1000.0 / 48000.0);
+        for (int i = 0; i < 480; ++i) { const double x = buf.getSample (0, i); const double s0 = x + c * s1 - s2; s2 = s1; s1 = s0; e += x * x; }
+        const double tone = (s1 * s1 + s2 * s2 - c * s1 * s2) * 2.0 / 480.0;
+        const float during = proc.meters.shortTerm.load();
+        check (e > 0.0 && tone / e > 0.95, "reference on: the output is the reference track");
+        check (std::abs (during - before) < 2.0f, "reference on: the meters keep measuring the master");
+        check (proc.referenceAudible(), "reference on: player reports audible");
+        proc.referenceOn = false;
+        feed (10);
+        check (! proc.referenceAudible(), "reference off: faded back to the master");
+        proc.clearReference();
+        feed (5);
+        proc.collectReferenceGarbage();
+        check (! proc.hasReference(), "reference cleared");
+    }
+
     juce::MemoryBlock mb;
     proc.getStateInformation (mb);
     MasterBlasterProcessor proc2;
     proc2.setStateInformation (mb.getData(), (int) mb.getSize());
     check (proc2.getActiveSnapshot() == 1 && proc2.snapshotUsed (0), "snapshots survive a state save/restore");
+    check (proc2.snapshotLabel (3) == "Warm", "snapshot labels survive a state save/restore");
     {
         // A new instance uses the Clean limiter; a session saved before v1.7 (no limStyle) keeps Classic.
         MasterBlasterProcessor fresh;
@@ -251,6 +306,11 @@ int main (int argc, char** argv)
             for (int i = 0; i < 100 && ! mbEd->getAnalyzer().hasReference(); ++i)
                 juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
             check (mbEd->getAnalyzer().hasReference(), "reference track analysed");
+            {
+                // A reopened editor shows the reference that is still loaded in the processor.
+                std::remove_reference_t<decltype (mbEd->getAnalyzer())> reopened (proc);
+                check (proc.hasReference() && reopened.hasReference(), "reference loaded: playable, and restored in a reopened editor");
+            }
 
             // Learn a Match EQ from the (noise-like) output vs. the reference, then make sure
             // a factory preset keeps it.
@@ -266,10 +326,61 @@ int main (int argc, char** argv)
         }
         wav.deleteFile();
     }
+    // Genre tonal range: measure three generated "songs" with the plugin's own code, check the
+    // saved file, then remove it (any range the user already had is put back afterwards).
+    const bool showTonal = argc > 2 && juce::String (argv[2]) == "tonal";
+    const auto popFile = MasterBlasterProcessor::tonalRangeFile (mb::targets::pop);
+    const auto userPopRange = popFile.existsAsFile() ? popFile.loadFileAsString() : juce::String();
+    if (auto* mbEd = dynamic_cast<MasterBlasterEditor*> (ed.get()))
+    {
+        popFile.deleteFile();
+        juce::Array<juce::File> songs;
+        for (int k = 0; k < 3; ++k)
+        {
+            const auto wav = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mb_song_" + juce::String (k) + ".wav");
+            wav.deleteFile();
+            juce::WavAudioFormat fmt;
+            std::unique_ptr<juce::AudioFormatWriter> w (fmt.createWriterFor (new juce::FileOutputStream (wav), 44100.0, 2, 24, {}, 0));
+            juce::AudioBuffer<float> b (2, 44100);
+            juce::Random rnd (10 + k);
+            const float a = 0.90f + 0.03f * (float) k; // slightly different tonal balance per song
+            float lp = 0.0f;
+            for (int sec = 0; sec < 8; ++sec)
+            {
+                for (int i = 0; i < 44100; ++i)
+                {
+                    lp = a * lp + (1.0f - a) * (rnd.nextFloat() * 2.0f - 1.0f);
+                    b.setSample (0, i, lp * 3.0f); b.setSample (1, i, lp * 3.0f);
+                }
+                w->writeFromAudioSampleBuffer (b, 0, 44100);
+            }
+            songs.add (wav);
+        }
+        auto& an = mbEd->getAnalyzer();
+        an.measureGenreRange (mb::targets::pop, juce::Array<juce::File> { songs[0] });
+        check (! MasterBlasterProcessor::loadTonalRange (mb::targets::pop).valid(), "genre range: one song is refused");
+        an.measureGenreRange (mb::targets::pop, songs);
+        for (int i = 0; i < 200 && ! MasterBlasterProcessor::loadTonalRange (mb::targets::pop).valid(); ++i)
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+        const auto pr = MasterBlasterProcessor::loadTonalRange (mb::targets::pop);
+        check (pr.valid() && pr.songs == 3 && MasterBlasterProcessor::tonalRangeSongs (mb::targets::pop).size() == 3,
+               "genre range: measured from 3 songs, saved with their names");
+        // Darker songs (a closer to 1) have less top end: the range must show the highs falling away.
+        check (pr.valid() && pr.centre[(size_t) mb::tonal::kPoints - 1] < pr.centre[4] - 6.0f, "genre range: the measured shape follows the songs");
+        check (! MasterBlasterProcessor::loadTonalRange (mb::targets::rock).valid(), "genre range: other genres are not affected");
+        if (showTonal) setValue ("genre", (float) mb::targets::pop);
+        else
+        {
+            MasterBlasterProcessor::saveTonalRange (mb::targets::pop, {}, {});
+            check (! popFile.existsAsFile(), "genre range: Remove deletes the file");
+        }
+        for (auto& f : songs) f.deleteFile();
+    }
     // For the screenshot: a rearranged chain with a second EQ, the clipper removed, and Listen on the Glue Comp.
     proc.setChainOrder ({ mb::modEq, mb::modMatch, mb::modDynEq, mb::modMulti, mb::modStereo, mb::modSat, mb::modGlue, mb::modEq + mb::kNumModules });
     proc.listenSlot.store (mb::modGlue);
     if (argc > 2 && juce::String (argv[2]) == "preview") proc.preview.store (mb::streaming::spotify); // renders the PREVIEW ON state
+    if (argc > 2 && juce::String (argv[2]) == "mblimit") { setValue ("limMb", 2.0f); setValue ("limGain", 8.0f); } // renders the multiband band meters
     // Keep audio flowing while the editor runs so the analyzer and meters fill in.
     for (int i = 0; i < 60; ++i)
     {
@@ -282,6 +393,8 @@ int main (int argc, char** argv)
     juce::FileOutputStream os (out);
     juce::PNGImageFormat().writeImageToStream (img, os);
     proc.listenSlot.store (-1);
+    if (userPopRange.isNotEmpty()) popFile.replaceWithText (userPopRange);
+    else popFile.deleteFile();
     std::printf (failures ? "%d FAILURE(S)\n" : "PROCESSOR CHECKS PASSED\n", failures);
     return failures ? 1 : 0;
 }

@@ -131,9 +131,13 @@ static void aliasTest (const char* name, ChainParams p, double fs, double f, dou
 // Limiter THD at a given amount of gain reduction on a low-frequency sine.
 static const char* const styleNames[] = { "Classic", "Clean", "Punchy", "Loud" };
 
-static void limiterThd (double f, double driveDb, double releaseMs, bool autoRel, int style = 0, double fs = 48000.0)
+static const char* const mbNames[] = { "", " + MB Light", " + MB Medium", " + MB Strong" };
+static const double mbAmounts[] = { 0.0, 0.4, 0.75, 1.0 };
+
+static void limiterThd (double f, double driveDb, double releaseMs, bool autoRel, int style = 0, double fs = 48000.0, int mb = 0)
 {
     ChainParams p = allOff(); p.limOn = true; p.limGainDb = driveDb; p.limReleaseMs = releaseMs; p.autoRelease = autoRel; p.limStyle = style;
+    p.limMbOn = mb > 0; p.limMbAmount = mbAmounts[mb];
     MasterChain c; c.setParams (p); c.prepare (fs);
     const size_t N = 1 << 16, skip = 24000;
     const double a = std::pow (10.0, -1.0 / 20.0); // sine peak at the ceiling before drive
@@ -142,14 +146,15 @@ static void limiterThd (double f, double driveDb, double releaseMs, bool autoRel
     const double ref = peakNear (s, f);
     double h = 0;
     for (int k = 2; k <= 10; ++k) h += std::pow (peakNear (s, k * f), 2);
-    std::printf ("  limiter %-11s %4.0f Hz sine, %4.1f dB GR, release %4.0f ms%s: THD = %6.1f dB (%.3f %%)\n",
-                 styleNames[style], f, driveDb, releaseMs, autoRel ? " auto" : "     ", db (std::sqrt (h) / ref), 100.0 * std::sqrt (h) / ref);
+    std::printf ("  limiter %-11s %4.0f Hz sine, %4.1f dB GR, release %4.0f ms%s%s: THD = %6.1f dB (%.3f %%)\n",
+                 styleNames[style], f, driveDb, releaseMs, autoRel ? " auto" : "     ", mbNames[mb], db (std::sqrt (h) / ref), 100.0 * std::sqrt (h) / ref);
 }
 
 // SMPTE-style IMD: 60 Hz + 7 kHz (4:1) through the limiter; sidebands at 7k +/- n*60.
-static void limiterImd (double driveDb, int style = 0, double fs = 48000.0)
+static void limiterImd (double driveDb, int style = 0, double fs = 48000.0, int mb = 0)
 {
     ChainParams p = allOff(); p.limOn = true; p.limGainDb = driveDb; p.limStyle = style;
+    p.limMbOn = mb > 0; p.limMbAmount = mbAmounts[mb];
     MasterChain c; c.setParams (p); c.prepare (fs);
     const size_t N = 1 << 17, skip = 24000;
     const double aL = 0.8 * std::pow (10.0, -1.0 / 20.0), aH = aL / 4.0;
@@ -162,8 +167,8 @@ static void limiterImd (double driveDb, int style = 0, double fs = 48000.0)
     const double ref = peakNear (s, 7000.0, 2);
     double side = 0;
     for (int n = 1; n <= 4; ++n) side += std::pow (peakNear (s, 7000.0 + 60.0 * n, 2), 2) + std::pow (peakNear (s, 7000.0 - 60.0 * n, 2), 2);
-    std::printf ("  limiter %-11s SMPTE IMD (60 Hz + 7 kHz 4:1), %4.1f dB drive: IMD = %6.1f dB (%.3f %%)\n",
-                 styleNames[style], driveDb, db (std::sqrt (side) / ref), 100.0 * std::sqrt (side) / ref);
+    std::printf ("  limiter %-11s SMPTE IMD (60 Hz + 7 kHz 4:1), %4.1f dB drive%s: IMD = %6.1f dB (%.3f %%)\n",
+                 styleNames[style], driveDb, mbNames[mb], db (std::sqrt (side) / ref), 100.0 * std::sqrt (side) / ref);
 }
 
 static void writeWav (const std::string& path, const std::vector<double>& L, const std::vector<double>& R, int fs)
@@ -206,6 +211,13 @@ int main (int argc, char** argv)
     limiterThd (40.0, 6.0, 300.0, false);
     for (int st = 0; st < 4; ++st)
         for (double gr : { 3.0, 6.0, 10.0 }) limiterImd (gr, st);
+    std::printf ("  -- Multiband limiting (Clean style) --\n");
+    for (int mb = 0; mb < 4; ++mb)
+    {
+        limiterThd (40.0, 6.0, 80.0, true, 1, 48000.0, mb);
+        limiterImd (6.0, 1, 48000.0, mb);
+        limiterImd (10.0, 1, 48000.0, mb);
+    }
 
     std::printf ("\n== 3. Default chain: frequency response and group delay (48 kHz, nothing driven) ==\n");
     {
@@ -283,11 +295,12 @@ int main (int argc, char** argv)
         for (int b = 0; b < 200; ++b)
         {
             for (int i = 0; i < 512; ++i) { L[(size_t) i] = R[(size_t) i] = 0.4 * std::sin (0.02 * (b * 512 + i)); }
+            if (b == 50) { e.limMbOn = true; c4.setParams (e); c4.applyLookaheadIfChanged(); }
             if (b == 100) { e.order = { modSat, modEq, modGlue }; e.orderCount = 3; e.liveMode = true; e.limLink = 0.5; e.limTransients = 0.5; e.limStyle = 2; c4.setParams (e); c4.applyLookaheadIfChanged(); }
             c4.process (L.data(), R.data(), 512);
         }
         g_counting = false;
-        std::printf ("  heap allocations during processing (incl. reorder + Live switch): %ld\n", g_allocs.load());
+        std::printf ("  heap allocations during processing (incl. Multiband on, reorder + Live switch): %ld\n", g_allocs.load());
     }
 
     std::printf ("\n== 5. CPU by sample rate (everything on) ==\n");

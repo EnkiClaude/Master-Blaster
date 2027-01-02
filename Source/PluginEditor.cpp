@@ -78,6 +78,10 @@ void LookAndFeel::drawToggleButton (Graphics& g, ToggleButton& b, bool highlight
 }
 
 //==============================================================================
+// Band audition for an Alt-dragged frequency knob (defined after the editor). Returns false
+// when the knob is not one that can be auditioned.
+static bool knobAudition (Component& knob, const String& paramId, double value, bool active);
+
 Knob::Knob (mbp::APVTS& s, const String& paramId, const String& text)
 {
     slider.setSliderStyle (Slider::RotaryHorizontalVerticalDrag);
@@ -85,13 +89,27 @@ Knob::Knob (mbp::APVTS& s, const String& paramId, const String& text)
     slider.setRotaryParameters (MathConstants<float>::pi * 1.25f, MathConstants<float>::pi * 2.75f, true);
     slider.setDoubleClickReturnValue (true, (double) s.getParameterRange (paramId).convertFrom0to1 (s.getParameter (paramId)->getDefaultValue()));
     const auto tip = mbp::tooltipFor (paramId);
-    slider.setTooltip (tip + (tip.isEmpty() ? "" : "\n") + "Double-click: reset. Click the value to type one.");
+    const auto base = paramId.endsWith ("_2") ? paramId.dropLastCharacters (2) : paramId;
+    const bool canAudition = StringArray { "lowShelfHz", "lowMidHz", "highMidHz", "highShelfHz", "dyn0Hz", "dyn1Hz" }.contains (base);
+    slider.setTooltip (tip + (tip.isEmpty() ? "" : "\n") + "Double-click: reset. Click the value to type one."
+                       + (canAudition ? "\nHold Alt (Option on Mac) while dragging to hear only this band." : ""));
     addAndMakeVisible (slider);
     label.setText (text, dontSendNotification);
     label.setJustificationType (Justification::centred);
     label.setInterceptsMouseClicks (false, false);
     addAndMakeVisible (label);
     att = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (s, paramId, slider);
+    id = paramId;
+    slider.onDragStart = [this]
+    {
+        auditioning = ModifierKeys::currentModifiers.isAltDown() && knobAudition (*this, id, slider.getValue(), true);
+    };
+    slider.onValueChange = [this] { if (auditioning) knobAudition (*this, id, slider.getValue(), true); };
+    slider.onDragEnd = [this]
+    {
+        if (auditioning) knobAudition (*this, id, slider.getValue(), false);
+        auditioning = false;
+    };
 }
 
 void Knob::resized()
@@ -152,9 +170,14 @@ void GrStrip::paint (Graphics& g)
 {
     const int n = (int) items.size();
     const float w = (float) getWidth() / (float) n;
+    // Active items are drawn right-aligned in their order; hidden ones leave the space on the left empty.
+    int shownCount = 0;
+    for (const auto& it : items) if (! it.active || it.active()) ++shownCount;
+    int slot = n - shownCount;
     for (int i = 0; i < n; ++i)
     {
-        auto cell = Rectangle<float> (w * (float) i, 0.0f, w, (float) getHeight()).reduced (3.0f, 0.0f);
+        if (items[(size_t) i].active && ! items[(size_t) i].active()) continue;
+        auto cell = Rectangle<float> (w * (float) slot++, 0.0f, w, (float) getHeight()).reduced (3.0f, 0.0f);
         g.setColour (colours::dim);
         g.setFont (FontOptions (10.0f));
         g.drawText (items[(size_t) i].name, cell.removeFromLeft (22.0f), Justification::centredLeft);
@@ -293,12 +316,19 @@ Analyzer::Analyzer (MasterBlasterProcessor& p) : proc (p)
 {
     fftData.assign ((size_t) fftSize * 2, 0.0f);
     avgPower.assign ((size_t) fftSize / 2 + 1, 0.0f);
+    if (proc.hasReference()) { refCurve = proc.referenceCurve; refName = proc.referenceName; } // editor reopened
     addAndMakeVisible (loadButton);
     addAndMakeVisible (clearButton);
     loadButton.setTooltip ("Load a reference track (WAV/AIFF/FLAC/MP3...). Its average spectrum is overlaid, loudness-aligned, so you can compare tonal balance.");
     clearButton.setTooltip ("Remove the reference curve.");
     loadButton.onClick = [this] { loadReference(); };
-    clearButton.onClick = [this] { refCurve.clear(); refName.clear(); matchStatus.clear(); repaint(); };
+    clearButton.onClick = [this] { refCurve.clear(); refName.clear(); matchStatus.clear(); proc.clearReference(); repaint(); };
+    addAndMakeVisible (hearRefButton);
+    hearRefButton.setClickingTogglesState (false);
+    hearRefButton.setTooltip ("Hear the reference track instead of your master, at the SAME LOUDNESS, so you compare sound, not volume. "
+                              "While the song plays it follows the song position; click again to return to your master. "
+                              "Monitoring only: never exported if you turn it off first, and never saved.");
+    hearRefButton.onClick = [this] { proc.referenceOn = ! proc.referenceOn.load(); };
 
     addAndMakeVisible (matchToggle);
     addAndMakeVisible (learnButton);
@@ -328,6 +358,8 @@ void Analyzer::resized()
     clearButton.setBounds (top.removeFromRight (60));
     top.removeFromRight (6);
     loadButton.setBounds (top.removeFromRight (140));
+    top.removeFromRight (6);
+    hearRefButton.setBounds (top.removeFromRight (80));
     top.removeFromRight (16);
     learnButton.setBounds (top.removeFromRight (100));
     top.removeFromRight (6);
@@ -345,7 +377,7 @@ float Analyzer::xForFreq (float f) const
 }
 
 // Averages power into numPoints log-spaced 1/6-octave bands from 20 Hz to 20 kHz (in dB).
-std::vector<float> Analyzer::toCurve (const std::vector<float>& power, double sampleRate) const
+std::vector<float> Analyzer::toCurve (const std::vector<float>& power, double sampleRate)
 {
     std::vector<float> curve ((size_t) numPoints, -150.0f);
     const int bins = (int) power.size();
@@ -366,6 +398,9 @@ std::vector<float> Analyzer::toCurve (const std::vector<float>& power, double sa
 
 void Analyzer::timerCallback()
 {
+    proc.collectReferenceGarbage();
+    hearRefButton.setEnabled (proc.hasReference());
+    hearRefButton.setToggleState (proc.referenceOn.load(), dontSendNotification);
     const double sr = proc.getCurrentSampleRate();
     if (sr <= 0.0) return;
     std::fill (fftData.begin(), fftData.end(), 0.0f);
@@ -381,7 +416,129 @@ void Analyzer::timerCallback()
         avgPower[b] += (pw - avgPower[b]) * a;
     }
     outCurve = toCurve (avgPower, sr);
+
+    // Genre range: reload when the genre changes; refresh the hint about once a second
+    // (the curve is a 2 s average, so faster would only flicker).
+    if (const int g = (int) proc.state.getRawParameterValue ("genre")->load(); g != tonalGenre)
+    {
+        tonalGenre = g;
+        tonal = MasterBlasterProcessor::loadTonalRange (g);
+        tonalTick = 0;
+    }
+    if (--tonalTick <= 0)
+    {
+        tonalTick = 25;
+        tonalHint.clear();
+        mb::tonal::Points pts {};
+        if (tonal.valid() && outCurve[0] > -140.0f && mb::tonal::sample (outCurve, pts))
+            tonalHint = String (mb::targets::profile (tonalGenre).name) + " range: " + mb::tonal::text (mb::tonal::evaluate (pts, tonal));
+    }
     repaint();
+}
+
+bool Analyzer::measureFile (const File& file, const std::atomic<bool>& aliveFlag, std::vector<float>& power, double& sr)
+{
+    AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<AudioFormatReader> reader (fm.createReaderFor (file));
+    if (reader == nullptr || reader->lengthInSamples < fftSize || reader->sampleRate <= 0.0) return false;
+    sr = reader->sampleRate;
+    const int64 total = std::min<int64> (reader->lengthInSamples, (int64) (sr * 600.0));
+    const int hop = fftSize / 2;
+    power.assign ((size_t) fftSize / 2 + 1, 0.0f);
+    dsp::FFT f (fftOrder);
+    dsp::WindowingFunction<float> w ((size_t) fftSize, dsp::WindowingFunction<float>::hann);
+    std::vector<float> frame ((size_t) fftSize, 0.0f), data ((size_t) fftSize * 2);
+    AudioBuffer<float> buf (2, fftSize);
+    int frames = 0;
+    // Streams the file in half-frame hops (50 % overlap), so nothing large is held in memory.
+    for (int64 start = 0; start + fftSize <= total && aliveFlag.load(); start += hop)
+    {
+        const int fresh = start == 0 ? fftSize : hop;
+        if (start > 0) std::copy (frame.begin() + hop, frame.end(), frame.begin());
+        reader->read (&buf, 0, fresh, start + fftSize - fresh, true, reader->numChannels > 1);
+        if (reader->numChannels < 2) buf.copyFrom (1, 0, buf, 0, 0, fresh);
+        for (int i = 0; i < fresh; ++i)
+            frame[(size_t) (fftSize - fresh + i)] = 0.5f * (buf.getSample (0, i) + buf.getSample (1, i));
+        std::fill (data.begin(), data.end(), 0.0f);
+        std::copy (frame.begin(), frame.end(), data.begin());
+        w.multiplyWithWindowingTable (data.data(), (size_t) fftSize);
+        f.performFrequencyOnlyForwardTransform (data.data(), true);
+        const float norm = 4.0f / (float) (fftSize * fftSize);
+        for (size_t b = 0; b < power.size(); ++b) power[b] += data[b] * data[b] * norm;
+        ++frames;
+    }
+    if (frames == 0 || ! aliveFlag.load()) return false;
+    for (auto& p : power) p /= (float) frames;
+    return true;
+}
+
+void Analyzer::measureGenreRange (int genre)
+{
+    if (genre <= mb::targets::notSet || genre >= mb::targets::numGenres || tonalBusy) return;
+    chooser = std::make_unique<FileChooser> ("Choose 3 or more finished songs in this genre (hold Ctrl / Cmd to pick several)",
+                                             File(), "*.wav;*.aif;*.aiff;*.flac;*.mp3;*.ogg;*.m4a");
+    chooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::canSelectMultipleItems,
+                          [this, genre] (const FileChooser& fc)
+                          {
+                              if (! fc.getResults().isEmpty()) measureGenreRange (genre, fc.getResults());
+                          });
+}
+
+void Analyzer::measureGenreRange (int genre, const Array<File>& songs)
+{
+    if (tonalBusy) return;
+    if (songs.size() < mb::tonal::kMinSongs)
+    {
+        tonalStatus = "Pick at least " + String (mb::tonal::kMinSongs) + " songs: one or two are a reference, not a range.";
+        repaint();
+        return;
+    }
+    tonalBusy = true;
+    tonalStatus = "Measuring songs: 0 of " + String (songs.size()) + "...";
+    repaint();
+    auto aliveFlag = alive;
+    SafePointer<Analyzer> safe (this);
+    Thread::launch ([songs, genre, aliveFlag, safe]
+    {
+        std::vector<mb::tonal::Points> measured;
+        StringArray names, failed;
+        for (int i = 0; i < songs.size() && aliveFlag->load(); ++i)
+        {
+            std::vector<float> power;
+            double sr = 44100.0;
+            mb::tonal::Points pts {};
+            if (measureFile (songs[i], *aliveFlag, power, sr) && mb::tonal::sample (toCurve (power, sr), pts))
+            {
+                measured.push_back (pts);
+                names.add (songs[i].getFileNameWithoutExtension());
+            }
+            else failed.add (songs[i].getFileName());
+            MessageManager::callAsync ([safe, done = i + 1, n = songs.size()]
+            {
+                if (auto* a = safe.getComponent()) { a->tonalStatus = "Measuring songs: " + String (done) + " of " + String (n) + "..."; a->repaint(); }
+            });
+        }
+        if (! aliveFlag->load()) return;
+        const auto pr = mb::tonal::build (measured);
+        const bool saved = pr.valid() && MasterBlasterProcessor::saveTonalRange (genre, pr, names);
+        MessageManager::callAsync ([safe, pr, saved, genre, failed, count = (int) measured.size()]
+        {
+            auto* a = safe.getComponent();
+            if (a == nullptr) return;
+            a->tonalBusy = false;
+            const String gname = mb::targets::profile (genre).name;
+            if (saved)
+                a->tonalStatus = gname + " range measured from " + String (count) + " songs."
+                                 + (failed.isEmpty() ? String() : " Could not read: " + failed.joinIntoString (", ") + ".");
+            else if (! pr.valid())
+                a->tonalStatus = "Only " + String (count) + " of the songs could be read; at least " + String (mb::tonal::kMinSongs) + " are needed.";
+            else
+                a->tonalStatus = "Could not save the range (is the user data folder writable?).";
+            a->reloadGenreRange();
+            a->repaint();
+        });
+    });
 }
 
 float Analyzer::eqResponseDb (float f) const
@@ -394,7 +551,8 @@ float Analyzer::eqResponseDb (float f) const
     if (get ("lowCutOn") > 0.5)
     {
         const double r = get ("lowCutHz") / f;
-        db += -10.0 * std::log10 (1.0 + std::pow (r, 8.0)); // 4th-order Butterworth
+        // 4th-order Butterworth, or 2nd-order at 12 dB/oct
+        db += -10.0 * std::log10 (1.0 + std::pow (r, get ("lowCutSlope") > 0.5 ? 4.0 : 8.0));
     }
     using T = mb::MatchedBiquad::Type;
     mb::MatchedBiquad b;
@@ -460,6 +618,40 @@ void Analyzer::paint (Graphics& g)
         g.strokePath (p, PathStrokeType (thick));
     };
 
+    // Genre range: a faint band in the same tilted view, aligned to the output's 200 Hz - 2 kHz level.
+    double outMid = 0.0;
+    mb::tonal::Points outPts {};
+    const bool showBand = tonal.valid() && outCurve.size() == (size_t) numPoints && outCurve[0] > -140.0f
+                          && mb::tonal::sample (outCurve, outPts, &outMid);
+    if (showBand)
+    {
+        Path upper, lower;
+        bool started = false;
+        for (int i = 0; i < numPoints; ++i)
+        {
+            const double f = mb::tonal::curveFreq (i, numPoints);
+            if (f < 25.0 || f > 18000.0) continue;
+            double c = 0.0, sp = 0.0;
+            mb::tonal::at (tonal, f, c, sp);
+            const float x = plot.getX() + plot.getWidth() * (float) i / (numPoints - 1);
+            const float yHi = jlimit (top, bottom, jmap ((float) (outMid + c + sp), specTop - specRange, specTop, bottom, top));
+            const float yLo = jlimit (top, bottom, jmap ((float) (outMid + c - sp), specTop - specRange, specTop, bottom, top));
+            if (! started) { upper.startNewSubPath (x, yHi); lower.startNewSubPath (x, yLo); started = true; }
+            else { upper.lineTo (x, yHi); lower.lineTo (x, yLo); }
+        }
+        // Band = upper edge left to right, then the lower edge back.
+        Path band (upper);
+        std::vector<Point<float>> lowPts;
+        for (Path::Iterator it (lower); it.next();) lowPts.emplace_back (it.x1, it.y1);
+        for (auto p = lowPts.rbegin(); p != lowPts.rend(); ++p) band.lineTo (*p);
+        band.closeSubPath();
+        g.setColour (colours::text.withAlpha (0.10f));
+        g.fillPath (band);
+        g.setColour (colours::text.withAlpha (0.25f));
+        g.strokePath (upper, PathStrokeType (0.8f));
+        g.strokePath (lower, PathStrokeType (0.8f));
+    }
+
     const auto aligned = alignedReference();
     if (! aligned.empty()) drawCurve (aligned, colours::ref, 1.6f, false);
     drawCurve (outCurve, colours::accent, 1.6f, true);
@@ -499,6 +691,19 @@ void Analyzer::paint (Graphics& g)
         legend (colours::text.withAlpha (0.8f), "EQ curve");
         if (refCurve.size() == (size_t) numPoints) legend (colours::ref, "Ref: " + refName);
         if (proc.state.getRawParameterValue ("matchOn")->load() > 0.5f) legend (colours::accent2, "Match EQ");
+        if (tonal.valid()) legend (colours::text.withAlpha (0.3f), String (mb::targets::profile (tonalGenre).name) + " range (" + String (tonal.songs) + " songs)");
+    }
+    // Genre range status (measuring / result) or verdict, along the bottom of the plot.
+    {
+        String line = tonalStatus.isNotEmpty() && (tonalBusy || tonalHint.isEmpty()) ? tonalStatus : tonalHint;
+        if (line.isEmpty() && tonalGenre > 0 && ! tonal.valid())
+            line = "No " + String (mb::targets::profile (tonalGenre).name) + " range yet: Targets / genre... > Measure range from my songs";
+        if (line.isNotEmpty())
+        {
+            g.setFont (FontOptions (11.0f));
+            g.setColour (tonalHint.isNotEmpty() && line == tonalHint && tonalHint.contains ("usual range (") ? colours::accent2 : colours::dim);
+            g.drawText (line, plot.toNearestInt().removeFromBottom (18).withTrimmedLeft (8), Justification::centredLeft);
+        }
     }
     if (matchStatus.isNotEmpty())
     {
@@ -588,25 +793,39 @@ void Analyzer::computeReference (File file)
         std::vector<float> power ((size_t) fftSize / 2 + 1, 0.0f);
         double sr = 44100.0;
         bool ok = false;
-        if (reader != nullptr)
+        std::shared_ptr<mb::ReferenceTrack> track;
+        if (reader != nullptr && reader->lengthInSamples > 0)
         {
+            // Decode the first 10 minutes once: the audio is kept for reference playback,
+            // and the tonal analysis below reads the same buffer.
             sr = reader->sampleRate;
+            const int64 total = std::min<int64> (reader->lengthInSamples, (int64) (sr * 600.0));
+            track = std::make_shared<mb::ReferenceTrack>();
+            track->sampleRate = sr;
+            track->name = file.getFileNameWithoutExtension().toStdString();
+            track->l.resize ((size_t) total);
+            track->r.resize ((size_t) total);
+            const int chunk = 1 << 16;
+            AudioBuffer<float> buf (2, chunk);
+            for (int64 pos = 0; pos < total && aliveFlag->load(); pos += chunk)
+            {
+                const int len = (int) std::min<int64> (chunk, total - pos);
+                reader->read (&buf, 0, len, pos, true, reader->numChannels > 1);
+                if (reader->numChannels < 2) buf.copyFrom (1, 0, buf, 0, 0, len);
+                std::copy (buf.getReadPointer (0), buf.getReadPointer (0) + len, track->l.begin() + pos);
+                std::copy (buf.getReadPointer (1), buf.getReadPointer (1) + len, track->r.begin() + pos);
+            }
+            if (aliveFlag->load()) track->measureLoudness();
+
             dsp::FFT f (fftOrder);
             dsp::WindowingFunction<float> w ((size_t) fftSize, dsp::WindowingFunction<float>::hann);
-            AudioBuffer<float> buf ((int) jmax (1u, reader->numChannels), fftSize);
             std::vector<float> data ((size_t) fftSize * 2);
-            const int64 total = std::min<int64> (reader->lengthInSamples, (int64) (sr * 600.0)); // first 10 minutes
             int frames = 0;
             for (int64 pos = 0; pos + fftSize <= total && aliveFlag->load(); pos += fftSize / 2)
             {
-                reader->read (&buf, 0, fftSize, pos, true, true);
                 std::fill (data.begin(), data.end(), 0.0f);
                 for (int i = 0; i < fftSize; ++i)
-                {
-                    float sum = 0.0f;
-                    for (int ch = 0; ch < buf.getNumChannels(); ++ch) sum += buf.getSample (ch, i);
-                    data[(size_t) i] = sum / (float) buf.getNumChannels();
-                }
+                    data[(size_t) i] = 0.5f * (track->l[(size_t) (pos + i)] + track->r[(size_t) (pos + i)]);
                 w.multiplyWithWindowingTable (data.data(), (size_t) fftSize);
                 f.performFrequencyOnlyForwardTransform (data.data(), true);
                 const float norm = 4.0f / (float) (fftSize * fftSize);
@@ -615,11 +834,17 @@ void Analyzer::computeReference (File file)
             }
             if (frames > 0) { for (auto& p : power) p /= (float) frames; ok = true; }
         }
-        MessageManager::callAsync ([safe, power, sr, ok, file]
+        MessageManager::callAsync ([safe, power, sr, ok, file, track]
         {
             if (auto* a = safe.getComponent())
             {
-                if (ok) { a->refCurve = a->toCurve (power, sr); a->refName = file.getFileNameWithoutExtension(); }
+                if (ok && track != nullptr) a->proc.setReference (std::make_unique<mb::ReferenceTrack> (std::move (*track)));
+                else a->proc.clearReference();
+                if (ok)
+                {
+                    a->refCurve = a->toCurve (power, sr); a->refName = file.getFileNameWithoutExtension();
+                    a->proc.referenceCurve = a->refCurve; a->proc.referenceName = a->refName;
+                }
                 else { a->refCurve.clear(); a->refName = "could not read " + file.getFileName(); }
                 a->repaint();
             }
@@ -938,7 +1163,109 @@ MeterPanel::MeterPanel (MasterBlasterProcessor& p) : proc (p), target (p.state, 
         else proc.autoMatch.start();
     };
     resetButton.onClick = [this] { proc.requestLoudnessReset(); status = "Integrated reset"; };
+    addAndMakeVisible (variationsButton);
+    variationsButton.setTooltip ("Fills the A / B / C / D snapshots with four starting points from your current settings: "
+                                 "A Balanced (as now), B Gentle (2 dB less drive, more punch), C Loud (2 dB more drive, multiband limiting), "
+                                 "D Warm (light saturation, a touch more low end, a touch less top). Click the letters to compare by ear. "
+                                 "Best right after Auto Match.");
+    variationsButton.onClick = [this]
+    {
+        auto fill = [this]
+        {
+            proc.fillStartingPoints();
+            status = "A Balanced, B Gentle, C Loud, D Warm: click the letters to compare";
+        };
+        Component::SafePointer<MeterPanel> safe (this);
+        if (proc.snapshotUsed (1) || proc.snapshotUsed (2) || proc.snapshotUsed (3))
+            AlertWindow::showOkCancelBox (MessageBoxIconType::QuestionIcon, "Replace snapshots?",
+                                          "This replaces what is stored in snapshots B, C and D. Your current settings stay as they are (in A).",
+                                          "Replace", "Cancel", this,
+                                          ModalCallbackFunction::create ([fill, safe] (int r)
+                                          { if (r == 1 && safe != nullptr) fill(); }));
+        else fill();
+    };
+    addAndMakeVisible (targetsButton);
+    targetsButton.setTooltip ("Pick a loudness target for a platform, or your genre. A genre sets its typical loudness "
+                              "and lets the meters and Auto Match check whether the dynamics are in the usual range.");
+    targetsButton.onClick = [this] { showTargetsMenu(); };
+    updateTargetsButton();
     startTimerHz (30);
+}
+
+void MeterPanel::updateTargetsButton()
+{
+    const int g = (int) proc.state.getRawParameterValue ("genre")->load();
+    targetsButton.setButtonText (g > 0 ? String ("Genre: ") + mb::targets::profile (g).name : String ("Targets / genre..."));
+}
+
+void MeterPanel::showTargetsMenu()
+{
+    struct Item { const char* label; float lufs; };
+    static const Item platforms[] = {
+        { "Streaming (Spotify, YouTube, Tidal, Amazon): -14 LUFS", -14.0f },
+        { "Apple Music: -16 LUFS", -16.0f },
+        { "Broadcast (EBU R128): -23 LUFS", -23.0f },
+        { "Loud CD / download: -9 LUFS", -9.0f },
+        { "Club / DJ: -8 LUFS", -8.0f },
+    };
+    PopupMenu m;
+    m.addSectionHeader ("Platform target");
+    int id = 1;
+    for (const auto& it : platforms) m.addItem (id++, it.label);
+    m.addSectionHeader ("Genre (sets its typical loudness and checks the dynamics)");
+    const int cur = (int) proc.state.getRawParameterValue ("genre")->load();
+    for (int g = 1; g < mb::targets::numGenres; ++g)
+    {
+        const auto& p = mb::targets::profile (g);
+        m.addItem (100 + g, String (p.name) + ": " + String (p.targetLufs, 0) + " LUFS", true, g == cur);
+    }
+    m.addSeparator();
+    m.addItem (100, "No genre", true, cur == 0);
+    if (cur > 0)
+    {
+        const String gname = mb::targets::profile (cur).name;
+        const auto range = MasterBlasterProcessor::loadTonalRange (cur);
+        m.addSeparator();
+        m.addSectionHeader ("Tonal balance range for " + gname + " (from your own songs)");
+        m.addItem (200, range.valid() ? "Measure again from my songs..." : "Measure range from my songs...");
+        if (range.valid())
+        {
+            PopupMenu songs;
+            for (const auto& s : MasterBlasterProcessor::tonalRangeSongs (cur)) songs.addItem (s, false, false, {});
+            m.addSubMenu ("Measured from " + String (range.songs) + " songs", songs);
+            m.addItem (201, "Remove " + gname + " range");
+        }
+    }
+    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&targetsButton),
+                     [safe = SafePointer<MeterPanel> (this)] (int r)
+    {
+        if (safe == nullptr || r == 0) return;
+        auto set = [&] (const char* pid, float plain)
+        {
+            auto* p = safe->proc.state.getParameter (pid);
+            const auto range = safe->proc.state.getParameterRange (pid);
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (range.convertTo0to1 (jlimit (range.start, range.end, plain)));
+            p->endChangeGesture();
+        };
+        const int genreNow = (int) safe->proc.state.getRawParameterValue ("genre")->load();
+        if (r == 200) { if (safe->onMeasureGenreRange) safe->onMeasureGenreRange (genreNow); return; }
+        if (r == 201)
+        {
+            MasterBlasterProcessor::saveTonalRange (genreNow, {}, {});
+            if (safe->onGenreRangeChanged) safe->onGenreRangeChanged();
+            return;
+        }
+        if (r >= 1 && r <= (int) std::size (platforms)) set ("targetLufs", platforms[r - 1].lufs);
+        else if (r >= 100)
+        {
+            const int g = r - 100;
+            set ("genre", (float) g);
+            if (g > 0) set ("targetLufs", (float) mb::targets::profile (g).targetLufs);
+        }
+        safe->updateTargetsButton();
+        safe->repaint();
+    });
 }
 
 void MeterPanel::saveReport()
@@ -960,6 +1287,7 @@ void MeterPanel::saveReport()
 void MeterPanel::timerCallback()
 {
     auto& m = proc.meters;
+    if (const int g = (int) proc.state.getRawParameterValue ("genre")->load(); g != shownGenre) { shownGenre = g; updateTargetsButton(); }
     auto fall = [] (float& v, float t, float rate) { v = t > v ? t : jmax (t, v - rate); };
     fall (d.in, m.inPeak.load(), 1.5f);
     fall (d.out, m.outPeak.load(), 1.5f);
@@ -968,6 +1296,7 @@ void MeterPanel::timerCallback()
     fall (d.lim, m.limGr.load(), 0.6f);
     fall (d.clip, m.clip.load(), 0.6f);
     d.lra = m.loudnessRange.load();
+    d.psr = m.psr.load(); d.psrMin = m.psrMin.load(); d.psrValid = m.psrValid.load(); d.stMax = m.shortTermMax.load();
     proc.readHistory (histS.data(), histM.data(), (int) histS.size());
     d.makeup = m.autoMakeup.load();
     d.match = m.matchGain.load();
@@ -975,6 +1304,7 @@ void MeterPanel::timerCallback()
     d.corr = m.correlation.load();
     matchButton.setToggleState (proc.autoMatch.isRunning(), dontSendNotification);
     matchButton.setButtonText (proc.autoMatch.isRunning() ? "Stop Auto Match" : "Auto Match");
+    variationsButton.setEnabled (! proc.autoMatch.isRunning());
     if (proc.autoMatch.getStatusSerial() != lastMatchSerial)
     {
         lastMatchSerial = proc.autoMatch.getStatusSerial();
@@ -1048,7 +1378,20 @@ void MeterPanel::paint (Graphics& g)
     {
         auto st = area.removeFromTop (58);
         const int pf = proc.preview.load();
-        if (pf != mb::streaming::off)
+        if (proc.referenceOn.load())
+        {
+            // Hearing the reference track instead of the master: hard to miss, like the preview.
+            auto banner = st.removeFromTop (34).toFloat();
+            g.setColour (colours::accent2);
+            g.fillRoundedRectangle (banner, 4.0f);
+            g.setColour (colours::bg);
+            g.setFont (FontOptions (12.0f, Font::bold));
+            g.drawText ("REFERENCE ON - turn off before export", banner.removeFromTop (18.0f), Justification::centred);
+            g.setFont (FontOptions (11.0f));
+            g.drawText (String ("Hearing the reference at your master's loudness") + (pf != mb::streaming::off ? " (with preview)" : ""),
+                        banner, Justification::centred);
+        }
+        else if (pf != mb::streaming::off)
         {
             // Hard to miss: the preview changes the plugin's output, so it must not be left on for an export.
             auto banner = st.removeFromTop (34).toFloat();
@@ -1065,7 +1408,7 @@ void MeterPanel::paint (Graphics& g)
         }
         g.setColour (colours::dim);
         g.setFont (FontOptions (11.0f));
-        g.drawFittedText (status, st, Justification::topLeft, pf != mb::streaming::off ? 2 : 4);
+        g.drawFittedText (status, st, Justification::topLeft, pf != mb::streaming::off || proc.referenceOn.load() ? 2 : 4);
     }
 
     auto bar = [&] (const String& name, float value, float minV, float maxV, bool fromRight, Colour c)
@@ -1108,6 +1451,50 @@ void MeterPanel::paint (Graphics& g)
     };
     line ("Loudness range (LRA)", d.i > -69.0f ? String (d.lra, 1) + " LU" : String ("--"));
     line ("Peak to loudness (PLR)", d.i > -69.0f && d.tp > -100.0f ? String (d.tp - d.i, 1) + " dB" : String ("--"));
+    {
+        // PSR: how much the peaks stand above the short-term loudness. Below about 6 dB the
+        // loudest part is squashed; 8-10 dB keeps punch.
+        auto b = area.removeFromTop (20);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawText ("Peak to short-term (PSR)", b, Justification::centredLeft);
+        g.setColour (d.psrValid && d.psrMin < 6.0f ? colours::accent2 : colours::text);
+        g.drawText (d.psrValid ? String (d.psr, 1) + " dB (min " + String (d.psrMin, 1) + ")" : String ("--"), b, Justification::centredRight);
+    }
+    {
+        // Low-end balance over the last ~3 s (sub 20-60 Hz and upper bass 60-200 Hz vs the rest).
+        auto b = area.removeFromTop (20);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawText ("Low end (sub / bass)", b, Justification::centredLeft);
+        String value ("--");
+        bool off = false;
+        if (proc.meters.lowValid.load())
+        {
+            const double sub = proc.meters.lowSubDb.load(), up = proc.meters.lowUpperDb.load();
+            const auto v = mb::lowend::evaluate (sub, up, (int) proc.state.getRawParameterValue ("genre")->load());
+            off = v != mb::lowend::balanced;
+            value = String (mb::lowend::word (v)) + " (" + String (roundToInt (sub)) + " / " + String (roundToInt (up)) + " dB)";
+        }
+        g.setColour (off ? colours::accent2 : colours::text);
+        g.drawText (value, b, Justification::centredRight);
+    }
+    if (const int genre = (int) proc.state.getRawParameterValue ("genre")->load(); genre > 0)
+    {
+        // Genre safe zone: PLR once there is a reading, LRA after 30 s of music.
+        const float secs = proc.meters.measuredSeconds.load();
+        const auto z = mb::targets::evaluate (genre, d.i > -69.0f && d.tp > -100.0f ? d.tp - d.i : -100.0,
+                                              d.i > -69.0f && secs >= 30.0f ? d.lra : -100.0);
+        using Z = mb::targets::SafeZone;
+        auto word = [] (Z::Status s) { return s == Z::inside ? "in range" : s == Z::tooDense ? "dense" : s == Z::tooOpen ? "open" : "--"; };
+        auto b = area.removeFromTop (20);
+        g.setColour (colours::dim);
+        g.setFont (FontOptions (11.0f));
+        g.drawText ("Genre check (PLR / LRA)", b, Justification::centredLeft);
+        const bool warn = z.plr == Z::tooDense || z.lra == Z::tooDense;
+        g.setColour (warn ? colours::accent2 : colours::text);
+        g.drawText (String (word (z.plr)) + " / " + word (z.lra), b, Justification::centredRight);
+    }
     if (d.i > -14.0f && proc.state.getRawParameterValue ("limCeiling")->load() > -1.95f)
     {
         auto b = area.removeFromTop (20);
@@ -1200,6 +1587,16 @@ void MeterPanel::paint (Graphics& g)
         };
         drawHist (histM, colours::dim.withAlpha (0.5f), 1.0f);
         drawHist (histS, colours::accent, 1.6f);
+        if (d.stMax > -69.0f && d.stMax >= lo && d.stMax <= hi)
+        {
+            // Loudest short-term moment since the last reset.
+            const float y = jmap (d.stMax, lo, hi, plotR.getBottom(), plotR.getY());
+            g.setColour (colours::accent2.withAlpha (0.8f));
+            const float dashes[] = { 4.0f, 3.0f };
+            g.drawDashedLine ({ plotR.getX(), y, plotR.getRight(), y }, dashes, 2, 1.0f);
+            g.setFont (FontOptions (10.0f));
+            g.drawText ("max " + String (d.stMax, 1), plotR.withHeight (12.0f).withY (y - 13.0f).reduced (4.0f, 0.0f), Justification::centredRight);
+        }
         historyArea = gArea;
     }
 
@@ -1243,12 +1640,53 @@ void MeterPanel::resized()
     target.setBounds (row.removeFromLeft (Panel::cellW).withHeight (Panel::cellH));
     row.removeFromLeft (10);
     auto buttons = row.withSizeKeepingCentre (row.getWidth(), 90);
-    matchButton.setBounds (buttons.removeFromTop (26));
+    {
+        auto m = buttons.removeFromTop (26);
+        variationsButton.setBounds (m.removeFromRight (m.getWidth() * 2 / 5));
+        m.removeFromRight (6);
+        matchButton.setBounds (m);
+    }
     buttons.removeFromTop (6);
     auto two = buttons.removeFromTop (26);
     resetButton.setBounds (two.removeFromLeft (two.getWidth() / 2 - 3));
     two.removeFromLeft (6);
     reportButton.setBounds (two);
+    buttons.removeFromTop (6);
+    targetsButton.setBounds (buttons.removeFromTop (26));
+}
+} // namespace mbgui
+
+namespace mbgui
+{
+static bool knobAudition (Component& knob, const String& paramId, double value, bool active)
+{
+    auto* ed = knob.findParentComponentOfClass<MasterBlasterEditor>();
+    if (ed == nullptr) return false;
+    auto& proc = ed->getProcessor();
+    const bool second = paramId.endsWith ("_2");
+    const auto base = second ? paramId.dropLastCharacters (2) : paramId;
+    struct Band { const char* hz; const char* q; int kind; };
+    static const Band bands[] = {
+        { "lowShelfHz", nullptr, 1 }, { "lowMidHz", "lowMidQ", 0 }, { "highMidHz", "highMidQ", 0 },
+        { "highShelfHz", nullptr, 2 }, { "dyn0Hz", "dyn0Q", 0 }, { "dyn1Hz", "dyn1Q", 0 },
+    };
+    for (const auto& b : bands)
+    {
+        if (base != b.hz) continue;
+        if (! active) { proc.auditionHz.store (0.0f); return true; }
+        float q = 0.7071f;
+        if (b.q != nullptr)
+            if (auto* v = proc.state.getRawParameterValue (String (b.q) + (second ? "_2" : ""))) q = v->load();
+        int kind = b.kind;
+        if (base.startsWith ("dyn")) // a Dynamic EQ band auditions with its shape: shelves hear below / above
+            if (auto* v = proc.state.getRawParameterValue (base.dropLastCharacters (2) + "Shape" + (second ? "_2" : "")))
+                kind = juce::jlimit (0, 2, (int) v->load());
+        proc.auditionQ.store (q);
+        proc.auditionKind.store (kind);
+        proc.auditionHz.store ((float) value);
+        return true;
+    }
+    return false;
 }
 } // namespace mbgui
 
@@ -1259,7 +1697,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
       stereo (p.state, "Stereo", "stereoOn", 3),
       sat (p.state, "Saturate", "satOn", 2),
       mb (p.state, "Multiband", "mbOn", 7),
-      dyn (p.state, "Dynamic EQ", "dynOn", 7),
+      dyn (p.state, "Dynamic EQ", "dynOn", 9),
       glue (p.state, "Glue Comp", "compOn", 6),
       clip (p.state, "Clipper", "clipOn", 2),
       lim (p.state, "Limiter", "limOn", 6),
@@ -1282,7 +1720,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     eq.addKnob ("lowMidDb", "Low Mid");
     eq.addToggle ("dcFilter", "DC Filter");
     eq.addKnob ("highMidDb", "High Mid");
-    eq.addSpacer();
+    eq.addChoice ("lowCutSlope", "LC Slope");
     eq.addKnob ("highShelfDb", "Air");
 
     stereo.addKnob ("lowWidth", "Low Width");
@@ -1299,6 +1737,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
 
     clip.addKnob ("clipLevel", "Level");
     clip.addKnob ("clipSoft", "Softness");
+    clip.addKnob ("clipAsym", "Asymmetry");
+    clip.addChoice ("clipCurve", "Curve");
 
     mb.addKnob ("xoverLow", "X-Low");
     mb.addKnob ("band0Thresh", "Low Thr");
@@ -1327,6 +1767,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     dyn.addKnob ("dyn0Range", "1 Range");
     dyn.addChoice ("dyn0Mode", "1 Mode");
     dyn.addChoice ("dyn0Dir", "1 Action");
+    dyn.addChoice ("dyn0Shape", "1 Shape");
+    dyn.addKnob ("dyn0Detect", "1 Detect");
     dyn.addKnob ("dynAttack", "Attack");
     dyn.addKnob ("dyn1Hz", "2 Freq");
     dyn.addKnob ("dyn1Q", "2 Q");
@@ -1334,6 +1776,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     dyn.addKnob ("dyn1Range", "2 Range");
     dyn.addChoice ("dyn1Mode", "2 Mode");
     dyn.addChoice ("dyn1Dir", "2 Action");
+    dyn.addChoice ("dyn1Shape", "2 Shape");
+    dyn.addKnob ("dyn1Detect", "2 Detect");
     dyn.addKnob ("dynRelease", "Release");
     dyn.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                 { "1", [&m] { return m.dynGr[0].load(); } },
@@ -1366,12 +1810,23 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     lim.addToggle ("truePeak", "True Peak");
     lim.addChoice ("dither", "Dither");
     lim.addToggle ("liveMode", "Live");
+    lim.addChoice ("limMb", "Multiband");
     clip.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
                                  { "", [&m] { return m.clip.load(); } } }),
                              70);
-    lim.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
-                                { "GR", [&m] { return m.limGr.load(); } } }),
-                            120);
+    {
+        // With Multiband on, the reduction of each band before the final limiter shows next to its GR.
+        auto mbOn = [this] { return proc.state.getRawParameterValue ("limMb")->load() > 0.5f && proc.state.getRawParameterValue ("limOn")->load() > 0.5f; };
+        lim.setHeaderComponent (std::make_unique<mbgui::GrStrip> (std::vector<mbgui::GrStrip::Item> {
+                                    { "Lo", [&m] { return m.limBandGr[0].load(); }, mbOn },
+                                    { "Mid", [&m] { return m.limBandGr[1].load(); }, mbOn },
+                                    { "Hi", [&m] { return m.limBandGr[2].load(); }, mbOn },
+                                    { "GR", [&m] { return m.limGr.load(); } } }),
+                                320);
+    }
+
+    meters.onMeasureGenreRange = [this] (int g) { analyzer.measureGenreRange (g); };
+    meters.onGenreRangeChanged = [this] { analyzer.reloadGenreRange(); };
 
     // Clicking a block in the Chain bar shows that copy of the effect in its panel.
     chainStrip.onShowSlot = [this] (int slot)
@@ -1431,8 +1886,8 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
     addMouseListener (this, true); // every click starts a new undo step
 
     // Rows: [EQ | Limiter] [Multiband | Glue] [Dynamic EQ | Stereo | Saturate] [Analyzer], meters on the right.
-    leftW = std::max ({ eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth(),
-                       dyn.preferredWidth() + stereo.preferredWidth() + sat.preferredWidth() + clip.preferredWidth() + 3 * gap });
+    leftW = std::max ({ eq.preferredWidth() + gap + lim.preferredWidth(), mb.preferredWidth() + gap + glue.preferredWidth() + gap + sat.preferredWidth(),
+                       dyn.preferredWidth() + stereo.preferredWidth() + clip.preferredWidth() + 2 * gap });
     rowH = std::max ({ eq.preferredHeight(), lim.preferredHeight(), mb.preferredHeight(), glue.preferredHeight(), dyn.preferredHeight() });
     baseW = gap + leftW + gap + metersW + gap;
     baseH = headerH + chainH + gap + 3 * (rowH + gap) + analyzerH + gap;
@@ -1448,6 +1903,7 @@ MasterBlasterEditor::MasterBlasterEditor (MasterBlasterProcessor& p)
 MasterBlasterEditor::~MasterBlasterEditor()
 {
     removeMouseListener (this);
+    proc.auditionHz.store (0.0f); // a band audition must not outlive the window
     setLookAndFeel (nullptr);
 }
 
@@ -1484,6 +1940,10 @@ void MasterBlasterEditor::timerCallback()
         const bool active = proc.getActiveSnapshot() == i;
         b.setToggleState (active, dontSendNotification);
         b.setAlpha (active || proc.snapshotUsed (i) ? 1.0f : 0.55f);
+        const auto label = proc.snapshotLabel (i);
+        const String tip = "Snapshot " + b.getButtonText() + (label.isNotEmpty() ? " (" + label + " starting point)" : String())
+                           + ": stores the current settings in the active slot and recalls this one. An empty slot starts as a copy of the current settings.";
+        if (b.getTooltip() != tip) b.setTooltip (tip);
     }
     bypassButton.setToggleState (proc.compare.load() == MasterBlasterProcessor::compareBypass, dontSendNotification);
     deltaButton.setToggleState (proc.compare.load() == MasterBlasterProcessor::compareDelta, dontSendNotification);
@@ -1619,8 +2079,8 @@ void MasterBlasterEditor::resized()
     chainStrip.setBounds (gap, headerH, baseW - 2 * gap, chainH);
     int y = headerH + chainH + gap;
     placeRow ({ &eq, &lim }, y);            y += rowH + gap;
-    placeRow ({ &mb, &glue }, y);           y += rowH + gap;
-    placeRow ({ &dyn, &stereo, &sat, &clip }, y);  y += rowH + gap;
+    placeRow ({ &mb, &glue, &sat }, y);     y += rowH + gap;
+    placeRow ({ &dyn, &stereo, &clip }, y); y += rowH + gap;
     analyzer.setBounds (gap, y, leftW, analyzerH);
     meters.setBounds (gap + leftW + gap, headerH + chainH + gap, metersW, baseH - headerH - chainH - 2 * gap);
 }

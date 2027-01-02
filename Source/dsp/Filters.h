@@ -216,17 +216,38 @@ private:
 // band-pass, so the gain can change every sample without recomputing any
 // coefficients (no zipper noise, no latency). The same band-pass output feeds
 // the detector, so the band reacts only to the frequencies it treats.
+//
+// Shapes: bell (as above), or a first-order low / high shelf built the same way
+// from a one-pole split (LP1 + HP1 = x exactly), so a dynamic shelf can never
+// bump or dip near its corner. Q is ignored for the shelves.
 class DynamicBand
 {
 public:
-    void setup (double freq, double q, double sampleRate) noexcept
+    enum Shape { bell = 0, lowShelf, highShelf };
+
+    void setup (double freq, double q, double sampleRate, int shapeIn = bell) noexcept
     {
         const double g = std::tan (kPi * std::clamp (freq, 10.0, sampleRate * 0.45) / sampleRate);
         k = 1.0 / std::max (q, 0.1);
         a1 = 1.0 / (1.0 + g * (g + k));
         a2 = g * a1;
         a3 = g * a2;
+        g1 = g / (1.0 + g);
+        if (shapeIn != shape) { reset(); shape = shapeIn; }
     }
+
+    // The part of the signal the band works on: the band-pass for a bell, the
+    // low part (low shelf) or high part (high shelf). Updates the filter state.
+    inline double part (int ch, double v0) noexcept
+    {
+        if (shape == bell) return bandpass (ch, v0);
+        auto& s = st[(size_t) ch];
+        const double v = (v0 - s.ic1) * g1; // TPT one-pole
+        const double lp = v + s.ic1;
+        s.ic1 = undenorm (lp + v);
+        return shape == lowShelf ? lp : v0 - lp;
+    }
+    int getShape() const noexcept { return shape; }
     void reset() noexcept { for (auto& s : st) s = {}; }
     void resetChannel (int ch) noexcept { st[(size_t) ch] = {}; }
 
@@ -245,6 +266,7 @@ public:
 private:
     struct State { double ic1 = 0.0, ic2 = 0.0; };
     std::array<State, 2> st {};
-    double k = 1.0, a1 = 1.0, a2 = 0.0, a3 = 0.0;
+    double k = 1.0, a1 = 1.0, a2 = 0.0, a3 = 0.0, g1 = 0.0;
+    int shape = bell;
 };
 } // namespace mb

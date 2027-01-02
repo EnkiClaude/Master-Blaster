@@ -273,9 +273,74 @@ v1.7/1.8 address the limiter and the stereo-and-dynamics items of the roadmap. T
 * It applies after the meters, so it can't feed back. With it off, the output is bit-exact.
 * The reference values for Apple's turn-up rule, Amazon, Tidal and Deezer are as widely reported, not confirmed. See `docs/notes/streaming-preview.md`.
 
-**Still open:**
-* multiband limiting,
-* codec preview,
-* linear-phase / HQ modes,
-* genre targets,
-* the P3 polish items.
+**Still open** at v1.8: multiband limiting, codec preview, linear-phase / HQ modes, genre targets, the P3 polish items.
+
+## Work since v1.8 (on the development branch, not yet released)
+
+* **Meters (P3).** PSR (true peak against the last 3 s of loudness) with its minimum since Reset, crest factor, and a short-term-max marker on the history graph. Calibrated on a stereo 997 Hz sine: crest 3.01 dB, PSR 0.00 dB.
+* **Clipper character (P3).**
+  * Curves: Smooth (v1.8, the default), Firm (cubic, reaches the threshold exactly) and Warm (arctan).
+  * Asymmetry: up to 6 dB lower negative threshold, giving a 2nd harmonic at −18 dBc. What the clipper removes is high-passed at 5 Hz, so no DC reaches the output.
+  * Aliasing stays below −91 dBc for every curve and asymmetry (10 kHz, 6 dB over, 44.1 kHz). The default is bit-exact with v1.8.
+* **Genre targets (P2).**
+  * 8 genre profiles (typical loudness, PLR and LRA windows) and a platform target menu.
+  * A safe-zone verdict in the meters, the Auto Match summary and the report. It sets no sound.
+* **Low-end phase (P3).** 12 dB/oct Low Cut option: about 4.9 ms less group delay at 40–45 Hz with a 30 Hz corner.
+* **Dither (P3).**
+  * Auto-blank already existed.
+  * New 16-bit psychoacoustic mode (9-tap F-weighted, 44.1/48 kHz): 2–6 kHz noise 19 dB below flat TPDF and 15 dB below first-order shaping. It stays bounded on full-scale square waves.
+* **Band audition (P2).** Alt/Option-drag an EQ or Dynamic EQ frequency knob to hear only that band. It is monitoring only and bit-exact when off.
+* **EQ automation (P3).**
+  * Coefficients now update every 16 samples instead of 32. Toggling a bell's gain by 6 dB, the stepping products drop from −67 to −78 dBc, for about 2 % more CPU (only while parameters move).
+  * The dynamic EQ bands already apply their gain per sample, so they had no stepping.
+* **Dynamic EQ upgrades (P2).** Per-band Shape (Bell, or first-order Low / High shelf: monotonic, no corner bump) and Detect (the detector ±3 octaves away from the band, e.g. a 1 kHz band keyed from 125 Hz). The defaults are bit-exact with v1.8.
+* **Multiband limiting (P2).**
+  * The Limiter's Multiband choice: a 3-band pre-limiter in front of the true-peak limiter, which keeps the ceiling guarantee.
+  * On a kick + hi-hat test at Medium, the hi-hat ducks 2.3 dB instead of 9.2 dB, at equal loudness.
+  * THD at most 0.005 % (40 Hz, 6 dB GR), 0 allocations, 2.5 ms extra latency only while on.
+  * See `docs/notes/multiband-limiting.md`.
+* **A-D ideas (P3).** Fills the four snapshots with Balanced / Gentle / Loud / Warm variations of the current settings. The rules are unit-tested and clamp to parameter ranges. The live settings stay in A; the slot labels are saved.
+* **Low-end balance meter (P3).** Sub (20–60 Hz) and upper bass (60–200 Hz) against the energy above 200 Hz, over about 3 s, with a plain-words verdict and genre windows. It costs 0.09 % of a core at 48 kHz.
+* **Hear ref (P2).**
+  * The loaded reference plays instead of the master, loudness-matched (integrated loudness at load vs the master's), with a 20 ms crossfade.
+  * It follows the host position, and plays at the right pitch at any file rate.
+  * Monitoring only: after the meters and the Analyzer, never saved, with a banner.
+  * A lock-free hand-off: replaced tracks are freed on the message thread after two audio blocks. AddressSanitizer is clean on the tests.
+* **Peak-after-encoding estimate: tried and dropped.** A 16 kHz linear-phase low-pass + true-peak detector raised peaks by at most 0.05 dB on limited test masters, far below the roughly 1 dB real encoders add. The −2 dBTP advice stays. See `docs/notes/next-features.md`.
+* **Review and CPU (refinement pass).**
+  * Reviewed the new code for thread safety (the reference hand-off, snapshot labels and chain order, multiband latency switching): no defects found.
+  * Full chain with every module on (multiband limiting off), v1.8 vs now, both measured on the same machine:
+
+    | Sample rate | v1.8 | Now |
+    |---|---|---|
+    | 44.1 kHz | 11.5 % | 11.9 % |
+    | 48 kHz | 12.5 % | 13.0 % |
+    | 96 kHz | 19.9 % | 20.8 % |
+
+    That is +3–4 %, mostly the 16-sample EQ coefficient steps and the new meters. The CPU row in the table above was measured on a faster machine.
+  * Multiband limiting adds about 1.2 points at 44.1 kHz while on.
+* **CPU optimisation pass (output bit-identical).** Every change keeps the audio, and the meters, bit-for-bit the same. Checked by the bit-exact hashes, a 1,500-block random-automation comparison against the previous code (parameters, order, Listen, Live; 44.1 and 96 kHz), the audit's quality numbers (identical to the last digit) and a new test that the stereo oversampler equals two mono ones.
+  * **Saturate / Clipper oversampling:** both channels now run in lockstep through fixed-size half-band stages. The four allpass chains are independent, so the CPU overlaps them. Same operations in the same order per channel.
+  * **True-peak skip test:** the limiter and meter detectors skip the full 16x evaluation when no inter-sample peak can matter. The test is now a per-tap bound (48 multiply-adds, always at or above the real value) instead of max |x| times the worst-case filter gain. It holds far more often.
+  * **Compressors:** the dB conversion is skipped when the level is clearly below the knee, where the reduction is exactly 0. This matters because Multiband alone has 9 compressors.
+  * **Per-chunk work:** the smoothing targets (about 20 log/pow calls) and the dynamics setup were recomputed every 16 samples. Now that happens only when a setting, the sample rate or the active order changes. The host side passes settings every block, so the chain compares them first.
+  * **Meters:** the limiter's GR and the true-peak max are converted to dB once per block instead of every sample.
+  * **Start-up:** the oversampler delay measurement (about 50 ms per chain creation or rate change) is remembered per (factor, rate).
+  * CPU, same machine, before → after:
+
+    | | 48 kHz | 96 kHz | 192 kHz |
+    |---|---|---|---|
+    | Everything on | 15.3 → 8.3 % | 23.8 → 13.3 % | 35.0 → 21.9 % |
+    | Default settings | 5.4 → 2.3 % | 10.1 → 4.5 % | 17.9 → 9.0 % |
+
+* **High sample rates (refinement).**
+  * Saturate / Clipper oversampling already scaled with the rate (8x up to 50 kHz, 4x up to 100 kHz, 2x above).
+  * The true-peak detectors (limiter and meter) always ran 16x. They now evaluate 8x at 88.2/96 kHz and 4x at 176.4/192 kHz, the same 1/768000 s grid in absolute time, via a second, reordered coefficient table.
+  * Worst-case true-peak underestimate for sines up to 0.2 fs, coarse grid vs full 16x: 0.000 vs 0.000 dB at both rates.
+  * 44.1/48 kHz stay bit-exact and equally fast.
+  * CPU with every module on (same machine): 96 kHz 20.9 → 20.6 %, 192 kHz 33.2 → 30.6 %. The rest of the high-rate cost scales with the sample rate.
+* **CI note.** One Linux pluginval run segfaulted after its last test (at exit). The rerun and 17 local runs (12 under gdb, including with the same seed) all passed, so it is treated as a flake for now.
+
+* **Genre tonal range.** The Analyzer band is measured from songs the user picks (3 or more), inside the plugin. No target numbers are shipped. Details and tests are in `docs/notes/tonal-balance-band.md`. Display only: the audio path is untouched (bit-exact hashes unchanged).
+
+**Still open:** codec preview (needs a real encoder), linear-phase / HQ modes.

@@ -2,6 +2,10 @@
 #include "../Source/dsp/MasterChain.h"
 #include "../Source/dsp/AutoMatch.h"
 #include "../Source/dsp/Streaming.h"
+#include "../Source/dsp/MultibandLimiter.h"
+#include "../Source/dsp/Variations.h"
+#include "../Source/dsp/ReferencePlayer.h"
+#include "../Source/dsp/TonalTargets.h"
 #include <cstdio>
 #include <complex>
 #include <ctime>
@@ -1489,6 +1493,705 @@ static void testDynEqModes()
     check (std::abs (loudUp) < 0.05, "dyn EQ Boost below: loud in-band tone untouched (dB)", loudUp);
 }
 
+// PSR (peak to short-term loudness) and crest factor over 3 s.
+static void testPsrCrest()
+{
+    const double fs = 48000.0;
+    ChainParams p = allOff();
+    MasterChain c; c.setParams (p); c.prepare (fs);
+    std::vector<double> L, R;
+    check (! c.getMeters().psrValid, "PSR: nothing shown before 3 s of audio", 0);
+    const double a = dbToGain (-6.0);
+    runChain (c, [&] (int i, double& l, double& r) { l = r = a * std::sin (2 * kPi * 997.0 / fs * i); }, (int) fs * 4, L, R);
+    const auto& m = c.getMeters();
+    // A stereo 997 Hz sine: crest factor 3.01 dB, and its loudness equals its peak level (BS.1770 calibration).
+    check (m.psrValid && std::abs (m.crest - 3.0103) < 0.05, "crest factor of a sine = 3.01 dB", m.crest);
+    check (std::abs (m.psr) < 0.2, "PSR of a stereo 997 Hz sine ~ 0 dB", m.psr);
+    const double sinePsr = m.psr;
+    // Short loud hits on a quiet bed raise the PSR; the minimum remembers the sine's value.
+    runChain (c, [&] (int i, double& l, double& r) { l = r = (i % 24000 < 48 ? 0.9 : 0.02) * std::sin (2 * kPi * 997.0 / fs * i); }, (int) fs * 4, L, R);
+    check (c.getMeters().psr > 15.0 && std::abs (c.getMeters().psrMin - sinePsr) < 0.05,
+           "PSR rises for spiky material and the minimum is kept (dB)", c.getMeters().psr);
+    c.resetLoudness();
+    check (! c.getMeters().psrValid, "PSR: reset clears it", 0);
+}
+
+// Clipper curves (Smooth / Firm / Warm) and asymmetry.
+static void testClipCurves()
+{
+    // Smooth with no asymmetry is the v1.8 clipper: the same output as before (checked by
+    // the aliasing and drive tests above). Every curve stays anti-aliased.
+    const char* names[] = { "Smooth", "Firm", "Warm" };
+    for (int cv = 0; cv < 3; ++cv)
+    {
+        auto p = allOff(); p.clipOn = true; p.clipSoftness = 0.6; p.clipCurve = cv; p.limCeilingDb = -6.0;
+        const double al = worstAliasDbc (p, 44100.0, 10000.0, 0.0);
+        check (al < -80.0, std::string ("clip curve ") + names[cv] + ", 6 dB over, 10 kHz: aliasing below -80 dBc", al);
+        p.clipAsym = 1.0;
+        const double aa = worstAliasDbc (p, 44100.0, 10000.0, 0.0);
+        check (aa < -80.0, std::string ("clip curve ") + names[cv] + " + full asymmetry: aliasing below -80 dBc", aa);
+    }
+    // Static curves: Firm never passes the threshold, all curves are continuous and monotonic,
+    // and the ADAA antiderivative matches a numerical integral of the curve.
+    for (int cv = 0; cv < 3; ++cv)
+    {
+        const auto side = ClipSide::make (0.5, 0.8, cv);
+        double prev = 0.0, maxY = 0.0, worstG = 0.0, integ = 0.0;
+        bool mono = true;
+        const double dx = 1.0e-4;
+        for (double x = dx; x < 4.0; x += dx)
+        {
+            const double y = side.f (x);
+            integ += 0.5 * (side.f (x - dx) + y) * dx;
+            mono = mono && y >= prev - 1e-12;
+            maxY = std::max (maxY, y); prev = y;
+            worstG = std::max (worstG, std::abs (side.G (x) - integ));
+        }
+        check (mono && maxY <= 0.5 + 1e-12, std::string ("clip curve ") + names[cv] + ": monotonic, never above the threshold", maxY);
+        check (worstG < 1e-6, std::string ("clip curve ") + names[cv] + ": antiderivative matches the curve", worstG);
+    }
+    // Asymmetry clips the negative half earlier, which adds even harmonics.
+    {
+        auto p = allOff(); p.clipOn = true; p.clipSoftness = 0.3; p.limCeilingDb = -6.0; p.dcFilter = false;
+        auto h2 = [&] (double asym)
+        {
+            p.clipAsym = asym;
+            MasterChain c; c.setParams (p); c.prepare (48000.0);
+            std::vector<double> L, R;
+            const double f = 1000.0, fs = 48000.0;
+            runChain (c, [&] (int i, double& l, double& r) { l = r = 0.9 * std::sin (2 * kPi * f / fs * i); }, 48000, L, R);
+            double re1 = 0, im1 = 0, re2 = 0, im2 = 0, mn = 0, mx = 0;
+            for (int i = 24000; i < 48000; ++i)
+            {
+                const double ph = 2 * kPi * f / fs * i;
+                re1 += L[(size_t) i] * std::cos (ph); im1 += L[(size_t) i] * std::sin (ph);
+                re2 += L[(size_t) i] * std::cos (2 * ph); im2 += L[(size_t) i] * std::sin (2 * ph);
+                mn = std::min (mn, L[(size_t) i]); mx = std::max (mx, L[(size_t) i]);
+            }
+            return std::make_pair (gainToDb (std::hypot (re2, im2) / std::hypot (re1, im1), -300.0), mx + mn);
+        };
+        const auto sym = h2 (0.0), asy = h2 (1.0);
+        check (sym.first < -100.0, "symmetric clipper: no 2nd harmonic (dBc)", sym.first);
+        check (asy.first > -40.0 && asy.second > 0.05, "asymmetric clipper: 2nd harmonic and a lower negative peak (dBc)", asy.first);
+        // No DC offset reaches the output.
+        p.clipAsym = 1.0;
+        MasterChain c; c.setParams (p); c.prepare (48000.0);
+        std::vector<double> L, R;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.9 * std::sin (2 * kPi * 1000.0 / 48000.0 * i); }, 96000, L, R);
+        double dc = 0.0;
+        for (int i = 48000; i < 96000; ++i) dc += L[(size_t) i];
+        dc /= 48000.0;
+        check (std::abs (dc) < 1e-4, "asymmetric clipper: no DC offset at the output", dc);
+    }
+}
+
+// Genre targets and the dynamics safe zone.
+static void testGenreTargets()
+{
+    using namespace mb::targets;
+    bool sane = true;
+    for (int g = 1; g < numGenres; ++g)
+    {
+        const auto& p = profile (g);
+        sane = sane && p.targetLufs >= -24.0 && p.targetLufs <= -5.0 && p.plrMin < p.plrMax && p.lraMin < p.lraMax;
+    }
+    check (sane, "genre table: targets inside the Target knob's range, windows ordered", 0);
+    check (evaluate (notSet, 3.0, 1.0).text.empty(), "no genre: no verdict", 0);
+    const auto dense = evaluate (edm, 4.5, -100.0);
+    check (dense.plr == SafeZone::tooDense && dense.lra == SafeZone::unknown && dense.text.find ("Denser") != std::string::npos,
+           "EDM at PLR 4.5 dB: too dense (LRA not measured yet)", 4.5);
+    const auto ok = evaluate (pop, 9.5, 6.0);
+    check (ok.plr == SafeZone::inside && ok.lra == SafeZone::inside && ok.text.find ("usual range") != std::string::npos,
+           "Pop at PLR 9.5 / LRA 6: in range", 9.5);
+    check (evaluate (classical, 10.0, 12.0).plr == SafeZone::tooDense, "Classical at PLR 10: too dense", 10.0);
+    check (evaluate (rock, 9.0, 1.5).lra == SafeZone::tooDense && evaluate (rock, 9.0, 1.5).text.find ("Glue") != std::string::npos,
+           "Rock with LRA 1.5: flagged as flattened", 1.5);
+    check (evaluate (pop, 14.0, 6.0).plr == SafeZone::tooOpen, "Pop at PLR 14: room for more loudness", 14.0);
+    check (profile (-3).targetLufs == -14.0 && profile (99).targetLufs == -14.0, "out-of-range genre falls back to Not set", 0);
+
+    // Auto Match's summary uses the genre's PLR window instead of the generic "very dense" note.
+    AutoMatchLogic logic; logic.start();
+    AutoMatchSettings st; st.targetLufs = -8.0; st.genre = edm; st.ceilingDb = -2.0;
+    AutoMatchMeasurement m; m.integratedLufs = -8.0; m.avgLimiterGrDb = 2.0; m.truePeakDb = -2.0; // PLR 6
+    const auto a = logic.next (m, st);
+    check (a.kind == AutoMatchAction::done && a.message.find ("usual range for EDM") != std::string::npos
+           && a.message.find ("Very dense") == std::string::npos, "Auto Match summary: EDM at PLR 6 is in range", 6.0);
+    st.genre = acoustic; st.targetLufs = -8.0; logic.start();
+    const auto b = logic.next (m, st);
+    check (b.message.find ("Denser than typical Acoustic") != std::string::npos, "Auto Match summary: acoustic at PLR 6 is too dense", 6.0);
+}
+
+// Psychoacoustic (9-tap F-weighted) dither: noise moves out of 2-6 kHz.
+static void testPsychoDither()
+{
+    auto bandNoise = [] (int mode, double fs, double lo, double hi)
+    {
+        Dither d; d.setMode (mode, fs);
+        const size_t N = 1 << 15;
+        std::vector<std::complex<double>> x (N);
+        for (size_t i = 0; i < N + 4096; ++i)
+        {
+            const double in = 0.25 * std::sin (2 * kPi * 441.0 / fs * (double) i) + 1e-3 * std::sin (0.37 * (double) i);
+            const double e = d.process (in, 0) - in;
+            if (i >= 4096) x[i - 4096] = e * (0.5 - 0.5 * std::cos (2 * kPi * (double) (i - 4096) / (double) N));
+        }
+        for (size_t i = 1, j = 0; i < N; ++i) { size_t bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap (x[i], x[j]); }
+        for (size_t len = 2; len <= N; len <<= 1)
+        {
+            const std::complex<double> wl (std::cos (-2 * kPi / (double) len), std::sin (-2 * kPi / (double) len));
+            for (size_t i = 0; i < N; i += len)
+            {
+                std::complex<double> w (1);
+                for (size_t j = 0; j < len / 2; ++j) { const auto u = x[i + j], v = x[i + j + len / 2] * w; x[i + j] = u + v; x[i + j + len / 2] = u - v; w *= wl; }
+            }
+        }
+        double e = 0.0; int n = 0;
+        for (size_t b = 1; b < N / 2; ++b) { const double f = (double) b * fs / (double) N; if (f >= lo && f < hi) { e += std::norm (x[b]); ++n; } }
+        return 10.0 * std::log10 (e / std::max (1, n));
+    };
+    const double flat = bandNoise (Dither::tpdf16, 44100.0, 2000.0, 6000.0);
+    const double first = bandNoise (Dither::shaped16, 44100.0, 2000.0, 6000.0);
+    const double psy = bandNoise (Dither::psycho16, 44100.0, 2000.0, 6000.0);
+    check (psy < flat - 12.0, "psychoacoustic dither: 2-6 kHz noise at least 12 dB below flat TPDF (dB)", psy - flat);
+    check (psy < first - 6.0, "psychoacoustic dither: quieter at 2-6 kHz than first-order shaping (dB)", psy - first);
+    const double psyTop = bandNoise (Dither::psycho16, 44100.0, 16000.0, 22050.0);
+    check (std::isfinite (psyTop) && psyTop < flat + 40.0, "psychoacoustic dither: stable, noise pushed into the top octave (dB above flat)", psyTop - flat);
+    const double psy48 = bandNoise (Dither::psycho16, 48000.0, 2000.0, 6000.0);
+    check (psy48 < flat - 10.0, "psychoacoustic dither also works at 48 kHz (dB vs flat)", psy48 - flat);
+    const double hr = bandNoise (Dither::psycho16, 96000.0, 2000.0, 6000.0);
+    const double hr1 = bandNoise (Dither::shaped16, 96000.0, 2000.0, 6000.0);
+    check (std::abs (hr - hr1) < 1.5, "at 96 kHz it falls back to first-order shaping (dB difference)", hr - hr1);
+    // A full-scale clipped input must not make the loop run away.
+    Dither d; d.setMode (Dither::psycho16, 44100.0);
+    double worst = 0.0;
+    for (int i = 0; i < 44100; ++i) worst = std::max (worst, std::abs (d.process (i % 2 ? 1.0 : -1.0, 0)));
+    check (worst < 1.001, "psychoacoustic dither stays bounded on a full-scale square wave", worst);
+}
+
+// 12 dB/oct low cut: -3 dB at the corner, half the slope, less low-end group delay.
+static void testLowCutSlope()
+{
+    const double fs = 48000.0;
+    auto measure = [&] (int slope, double f, double& gdMs)
+    {
+        auto p = allOff(); p.eqOn = true; p.lowCutOn = true; p.lowCutHz = 30.0; p.lowCutSlope = slope; p.dcFilter = false;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs * 3;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.5 * std::sin (2 * kPi * f / fs * i); }, n, L, R);
+        double re = 0, im = 0, ri = 0, ii = 0;
+        for (int i = n / 2; i < n; ++i)
+        {
+            const double ph = 2 * kPi * f / fs * i;
+            re += L[(size_t) i] * std::cos (ph); im += L[(size_t) i] * std::sin (ph);
+            ri += 0.5 * std::sin (ph) * std::cos (ph); ii += 0.5 * std::sin (ph) * std::sin (ph);
+        }
+        const std::complex<double> h = std::complex<double> (re, im) / std::complex<double> (ri, ii);
+        gdMs = std::arg (h); // phase; turned into group delay below
+        return gainToDb (std::abs (h));
+    };
+    double ph24a, ph24b, ph12a, ph12b;
+    const double g24 = measure (0, 30.0, ph24a), g12 = measure (1, 30.0, ph12a);
+    check (std::abs (g24 + 3.01) < 0.3 && std::abs (g12 + 3.01) < 0.3, "low cut 24 and 12 dB/oct: -3 dB at the corner", g12);
+    const double a24 = measure (0, 15.0, ph24b), a12 = measure (1, 15.0, ph12b);
+    check (std::abs (a24 + 24.1) < 1.0 && std::abs (a12 + 12.3) < 1.0, "an octave below: about -24 dB vs -12 dB", a12);
+    // Group delay around 40-45 Hz from the phase difference (unwrapped by the small step).
+    double p1, p2, q1, q2;
+    measure (0, 40.0, p1); measure (0, 45.0, p2); measure (1, 40.0, q1); measure (1, 45.0, q2);
+    auto unwrap = [] (double d) { while (d > kPi) d -= 2 * kPi; while (d < -kPi) d += 2 * kPi; return d; };
+    // The correlation above yields the conjugate response, so the phase slope's sign is flipped.
+    // The chain latency adds the same delay to both, so the difference is the filters' alone.
+    const double gd24 = unwrap (p2 - p1) / (2 * kPi * 5.0) * 1000.0, gd12 = unwrap (q2 - q1) / (2 * kPi * 5.0) * 1000.0;
+    check (gd12 < gd24 - 3.0, "12 dB/oct: at least 3 ms less bass group delay at 40-45 Hz (ms, 24 vs 12)", gd24 - gd12);
+}
+
+// Band audition (Alt-drag a frequency knob): monitoring-only band-pass.
+static void testBandAudition()
+{
+    const double fs = 48000.0;
+    auto level = [&] (double f, double hz, int kind, double* meterLufs = nullptr)
+    {
+        auto p = allOff(); p.auditionHz = hz; p.auditionQ = 1.0; p.auditionKind = kind;
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs * 2;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = 0.25 * std::sin (2 * kPi * f / fs * i); }, n, L, R);
+        double e = 0;
+        for (int i = n / 2; i < n; ++i) e += L[(size_t) i] * L[(size_t) i];
+        if (meterLufs) *meterLufs = c.getMeters().shortTerm;
+        return gainToDb (std::sqrt (e / (n / 2)) / (0.25 / std::sqrt (2.0)));
+    };
+    double mOn, mOff;
+    const double inBand = level (1000.0, 1000.0, 0, &mOn);
+    const double far = level (8000.0, 1000.0, 0);
+    level (1000.0, 0.0, 0, &mOff);
+    check (inBand > -2.0 && far < -24.0, "audition bell at 1 kHz: passes 1 kHz, 8 kHz at least 24 dB down (dB)", far);
+    check (std::abs (mOn - mOff) < 1e-9, "audition is monitoring only: meters unchanged", mOn - mOff);
+    check (level (60.0, 200.0, 1) > -1.0 && level (2000.0, 200.0, 1) < -18.0, "audition low shelf: hears below the corner", 0);
+    check (level (9000.0, 3000.0, 2) > -1.0 && level (300.0, 3000.0, 2) < -18.0, "audition high shelf: hears above the corner", 0);
+    // Off is bit-exact: no audition vs a run whose audition was switched on and off again long ago.
+    auto p = allOff(); p.limOn = true; p.limGainDb = 4.0;
+    MasterChain a, b; a.setParams (p); a.prepare (fs); b.setParams (p); b.prepare (fs);
+    std::vector<double> La, Ra, Lb, Rb;
+    runChain (a, [&] (int i, double& l, double& r) { l = 0.5 * std::sin (0.01 * i); r = 0.4 * std::sin (0.013 * i); }, 5120, La, Ra);
+    p.auditionHz = 500.0; b.setParams (p);
+    runChain (b, [&] (int i, double& l, double& r) { l = 0.5 * std::sin (0.01 * i); r = 0.4 * std::sin (0.013 * i); }, 2560, Lb, Rb);
+    p.auditionHz = 0.0; b.setParams (p);
+    std::vector<double> Lb2, Rb2;
+    runChain (b, [&] (int i, double& l, double& r) { l = 0.5 * std::sin (0.01 * (i + 2560)); r = 0.4 * std::sin (0.013 * (i + 2560)); }, 2560, Lb2, Rb2);
+    // After the 20 ms fade-out (well within 2560 samples) the output equals the never-auditioned run.
+    double diff = 0.0;
+    for (int i = 2000; i < 2560; ++i) diff = std::max (diff, std::abs (Lb2[(size_t) i] - La[(size_t) (i + 2560)]));
+    check (diff == 0.0, "audition off again: output bit-exact after the fade", diff);
+}
+
+// Moving EQ: coefficient stepping products (every kChunk samples) stay low.
+static void testEqAutomationProducts()
+{
+    const double fs = 48000.0;
+    auto p = allOff(); p.eqOn = true; p.lowCutOn = false; p.highMidHz = 1500.0; p.highMidQ = 1.0;
+    MasterChain c; c.setParams (p); c.prepare (fs);
+    const size_t N = 1 << 16;
+    std::vector<double> out, L (256), R (256);
+    long t = 0;
+    for (size_t done = 0; done < N + 16384; done += 256)
+    {
+        p.highMidDb = ((t / 4800) % 2) ? 6.0 : 0.0; // toggles every 100 ms; the 20 ms smoother ramps it
+        c.setParams (p);
+        for (int i = 0; i < 256; ++i) L[(size_t) i] = R[(size_t) i] = 0.3 * std::sin (2 * kPi * 1000.0 / fs * (double) (t + i));
+        c.process (L.data(), R.data(), 256); t += 256;
+        if (done >= 16384) out.insert (out.end(), L.begin(), L.end());
+    }
+    std::vector<std::complex<double>> x (N);
+    for (size_t i = 0; i < N; ++i) x[i] = out[i] * (0.5 - 0.5 * std::cos (2 * kPi * (double) i / (double) N));
+    for (size_t i = 1, j = 0; i < N; ++i) { size_t bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap (x[i], x[j]); }
+    for (size_t len = 2; len <= N; len <<= 1)
+    {
+        const std::complex<double> wl (std::cos (-2 * kPi / (double) len), std::sin (-2 * kPi / (double) len));
+        for (size_t i = 0; i < N; i += len)
+        {
+            std::complex<double> w (1);
+            for (size_t j = 0; j < len / 2; ++j) { const auto u = x[i + j], v = x[i + j + len / 2] * w; x[i + j] = u + v; x[i + j + len / 2] = u - v; w *= wl; }
+        }
+    }
+    // Ignore the intended gain movement (sidebands within 300 Hz of the tone and its harmonics).
+    double ref = 0.0, worst = 0.0;
+    const double bin = fs / (double) N;
+    for (size_t b = 1; b < N / 2; ++b)
+    {
+        const double f = (double) b * bin, m = std::abs (x[b]);
+        if (std::abs (f - 1000.0) < 60.0) ref = std::max (ref, m);
+        else if (f > 20.0 && f < 20000.0 && std::abs (f - 1000.0) > 300.0 && std::abs (f - 2000.0) > 300.0 && std::abs (f - 3000.0) > 300.0)
+            worst = std::max (worst, m);
+    }
+    const double dbc = gainToDb (worst / ref, -300.0);
+    check (dbc < -75.0, "EQ gain automation: stepping products below -75 dBc", dbc);
+}
+
+// Dynamic EQ shelves and a detector at another frequency.
+static void testDynShelvesAndDetect()
+{
+    const double fs = 48000.0;
+    // 1. The shelf shape with a fixed gain of 0.5 (-6 dB): monotonic from unity to -6 dB, no bump.
+    for (int shape : { (int) DynamicBand::lowShelf, (int) DynamicBand::highShelf })
+    {
+        double prev = shape == DynamicBand::lowShelf ? -100.0 : 100.0, lo = 1e9, hi = -1e9;
+        bool mono = true;
+        // Exact response from the impulse response: y = x + (0.5 - 1) * part(x) is linear.
+        std::vector<double> h (16384);
+        {
+            DynamicBand d; d.setup (500.0, 1.0, fs, shape);
+            for (size_t i = 0; i < h.size(); ++i) { const double x = i == 0 ? 1.0 : 0.0; h[i] = x - 0.5 * d.part (0, x); }
+        }
+        for (double f = 20.0; f < 20000.0; f *= 1.12)
+        {
+            std::complex<double> H = 0.0;
+            for (size_t i = 0; i < h.size(); ++i) H += h[i] * std::polar (1.0, -2 * kPi * f / fs * (double) i);
+            const double db = gainToDb (std::abs (H));
+            mono = mono && (shape == DynamicBand::lowShelf ? db >= prev - 1e-3 : db <= prev + 1e-3);
+            prev = db; lo = std::min (lo, db); hi = std::max (hi, db);
+        }
+        check (mono && hi < 0.01 && lo > -6.03, shape == DynamicBand::lowShelf ? "dynamic low shelf: monotonic 0 to -6 dB, no bump" : "dynamic high shelf: monotonic 0 to -6 dB, no bump", lo);
+    }
+    // 2. In the chain: a dynamic low shelf cuts a loud 50 Hz tone by the range, leaves a loud 5 kHz tone alone.
+    auto toneGain = [&] (ChainParams p, double fLoud, double aLoud, double fMeas, double aMeas)
+    {
+        MasterChain c; c.setParams (p); c.prepare (fs);
+        std::vector<double> L, R;
+        const int n = (int) fs * 2;
+        runChain (c, [&] (int i, double& l, double& r) { l = r = aLoud * std::sin (2 * kPi * fLoud / fs * i) + aMeas * std::sin (2 * kPi * fMeas / fs * i); }, n, L, R);
+        const int lat = c.getLatencySamples();
+        double re = 0, im = 0;
+        for (int i = n / 2; i < n; ++i)
+        {
+            const double ph = 2 * kPi * fMeas / fs * (i - lat);
+            re += L[(size_t) i] * std::sin (ph); im += L[(size_t) i] * std::cos (ph);
+        }
+        return gainToDb (2.0 * std::hypot (re, im) / (n / 2) / aMeas);
+    };
+    auto p = allOff(); p.dynOn = true; p.dynShape = { DynamicBand::lowShelf, DynamicBand::bell };
+    p.dynHz = { 400.0, 3000.0 }; p.dynThreshDb = { -30.0, 0.0 }; p.dynRangeDb = { -6.0, 0.0 };
+    // A first-order shelf is gentle: a decade below its 400 Hz corner it reaches -5.9 of the -6 dB.
+    const double bass = toneGain (p, 40.0, 0.0, 40.0, 0.5);
+    const double treble = toneGain (p, 5000.0, 0.0, 5000.0, 0.5);
+    check (bass < -5.7 && bass > -6.05 && std::abs (treble) < 0.3, "dynamic low shelf: loud 40 Hz cut by the range, 5 kHz untouched (dB)", bass);
+    // 3. Detect -3 oct: a 1 kHz bell listens at 125 Hz, so a quiet 1 kHz tone is cut only while 125 Hz is loud.
+    auto q = allOff(); q.dynOn = true; q.dynHz = { 1000.0, 3000.0 }; q.dynQ = { 1.5, 2.0 };
+    q.dynThreshDb = { -20.0, 0.0 }; q.dynRangeDb = { -6.0, 0.0 }; // 125 Hz leaks into the 1 kHz band at about -27 dB
+    const double plain = toneGain (q, 125.0, 0.5, 1000.0, 0.01);
+    q.dynDetectOct = { -3.0, 0.0 };
+    const double keyed = toneGain (q, 125.0, 0.5, 1000.0, 0.01);
+    const double keyedQuiet = toneGain (q, 125.0, 0.0, 1000.0, 0.01);
+    check (std::abs (plain) < 0.5 && keyed < -5.0 && std::abs (keyedQuiet) < 0.5,
+           "Detect -3 oct: 1 kHz cut only while 125 Hz is loud (dB)", keyed);
+}
+
+// Multiband pre-limiter prototype (not in the chain yet).
+static void testMultibandLimiter()
+{
+    const double fs = 48000.0;
+    // 1. Below its ceilings it is an allpass: flat magnitude at every frequency.
+    double worst = 0.0;
+    for (double f : { 40.0, 120.0, 400.0, 2000.0, 5000.0, 12000.0 })
+    {
+        MultibandLimiter m; m.prepare (fs, 2.0); m.setParams (-1.0, 0.75, 80.0, true, 1.0);
+        double eIn = 0, eOut = 0;
+        const int n = (int) fs;
+        for (int i = 0; i < n; ++i)
+        {
+            const double x = 0.1 * std::sin (2 * kPi * f / fs * i);
+            double l = x, r = x;
+            m.process (l, r);
+            if (i > n / 2) { eIn += x * x; eOut += l * l; }
+        }
+        worst = std::max (worst, std::abs (10.0 * std::log10 (eOut / eIn)));
+    }
+    check (worst < 0.02, "multiband limiter below its ceilings: flat (worst dB)", worst);
+
+    // 2. A loud kick with hi-hat and 1 kHz tones: the hi-hat is ducked much less than by the wideband limiter alone,
+    //    the loudness is about the same, and the output ceiling still holds.
+    auto run = [&] (bool useMb, double& hatGrMax, double& rmsDb, double& tpDb)
+    {
+        TruePeakLimiter out; out.prepare (fs, 2.0); out.setParams (-1.0, 80.0, true, true); out.setCharacter (1, 1.0, 0.0);
+        MultibandLimiter m; m.prepare (fs, 2.0); m.setParams (-1.0, 0.75, 80.0, true, 1.0);
+        TruePeakDetector det;
+        const double drive = dbToGain (8.0);
+        const int n = (int) fs * 4;
+        hatGrMax = 0.0; double e = 0.0, tp = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double t = (i % 24000) / fs;
+            const double kick = 0.9 * std::exp (-t / 0.08) * std::sin (2 * kPi * (50 + 80 * std::exp (-t / 0.01)) * t);
+            const double x = drive * (kick + 0.08 * std::sin (2 * kPi * 1000.0 / fs * i) + 0.06 * std::sin (2 * kPi * 8000.0 / fs * i));
+            double l = x, r = x;
+            if (useMb) m.process (l, r);
+            out.process (l, r);
+            tp = std::max (tp, det.process (l));
+            if (i > n / 2)
+            {
+                hatGrMax = std::max (hatGrMax, out.getReductionDb() + (useMb ? m.getBandReductionDb (2) : 0.0));
+                e += l * l;
+            }
+        }
+        rmsDb = 10.0 * std::log10 (e / (n / 2)); tpDb = gainToDb (tp);
+    };
+    double hatW, rmsW, tpW, hatM, rmsM, tpM;
+    run (false, hatW, rmsW, tpW);
+    run (true, hatM, rmsM, tpM);
+    std::printf ("       (hi-hat reduction: wideband %.2f dB, multiband 75 %% %.2f dB; rms %.2f vs %.2f dBFS)\n", hatW, hatM, rmsW, rmsM);
+    check (hatM < 0.5 * hatW, "multiband 75 %: hi-hat ducked less than half as much as wideband only (dB)", hatM);
+    check (std::abs (rmsM - rmsW) < 0.5, "multiband 75 %: loudness within 0.5 dB of wideband only (dB)", rmsM - rmsW);
+    check (tpM <= -1.0 + 0.07, "multiband + output limiter: true peak at or below the ceiling (dBTP)", tpM);
+}
+
+// Multiband limiting in the chain: latency only while on, skipped in Live mode, ceiling holds.
+static void testMultibandInChain()
+{
+    const double fs = 48000.0;
+    ChainParams p; p.limGainDb = 10.0;
+    MasterChain c; c.setParams (p); c.prepare (fs);
+    const int base = c.getLatencySamples();
+    p.limMbOn = true; p.limMbAmount = 0.75; c.setParams (p);
+    const bool changed = c.applyLookaheadIfChanged();
+    const int withMb = c.getLatencySamples();
+    check (changed && withMb > base, "multiband on: latency reported and increased (samples)", withMb - base);
+    p.liveMode = true; c.setParams (p); c.applyLookaheadIfChanged();
+    const int live = c.getLatencySamples();
+    p.liveMode = false; c.setParams (p); c.applyLookaheadIfChanged();
+    check (live < base, "multiband is skipped in Live mode (latency below the normal base)", live);
+    check (c.getLatencySamples() == withMb, "multiband back on after Live: same latency", c.getLatencySamples());
+    // Kick + tones driven 10 dB: true peak at or below the ceiling with multiband on.
+    TruePeakDetector det;
+    std::vector<double> L, R;
+    runChain (c, [&] (int i, double& l, double& r)
+    {
+        const double t = (i % 24000) / fs;
+        const double kick = 0.9 * std::exp (-t / 0.08) * std::sin (2 * kPi * (50 + 80 * std::exp (-t / 0.01)) * t);
+        l = kick + 0.08 * std::sin (2 * kPi * 1000.0 / fs * i) + 0.06 * std::sin (2 * kPi * 8000.0 / fs * i);
+        r = kick + 0.07 * std::sin (2 * kPi * 1500.0 / fs * i);
+    }, (int) fs * 3, L, R);
+    double tp = 0.0;
+    for (size_t i = (size_t) fs; i < L.size(); ++i) tp = std::max ({ tp, det.process (L[i]) });
+    check (gainToDb (tp) <= -1.0 + 0.07, "chain with multiband limiting: true peak at or below the ceiling (dBTP)", gainToDb (tp));
+    p.limMbOn = false; c.setParams (p); c.applyLookaheadIfChanged();
+    check (c.getLatencySamples() == base, "multiband off: latency back to normal", c.getLatencySamples());
+}
+
+// Starting points for A/B/C/D: each variation changes only what it says, inside the parameter ranges.
+static void testVariations()
+{
+    using namespace mb::variations;
+    Values base { { "limGain", 1.0f }, { "limRelease", 800.0f }, { "limTransients", 90.0f }, { "compThresh", -18.0f },
+                  { "limMb", 0.0f }, { "satOn", 0.0f }, { "satDrive", 9.0f }, { "satWarmth", 10.0f }, { "satMix", 50.0f },
+                  { "eqOn", 0.0f }, { "lowShelfDb", 11.5f }, { "highShelfDb", -11.5f }, { "targetLufs", -14.0f } };
+    auto changed = [&] (const Values& v)
+    {
+        int n = 0;
+        for (const auto& [k, x] : v) if (base.count (k) == 0 || base.at (k) != x) ++n;
+        return n;
+    };
+    check (make (base, balanced) == base, "variation Balanced = the current settings", 0);
+    const auto g = make (base, gentle);
+    check (g.at ("limGain") == 0.0f && g.at ("limRelease") == 1000.0f && g.at ("limTransients") == 100.0f && g.at ("compThresh") == -15.0f
+           && changed (g) == 4, "variation Gentle: drive -2 (floor 0), release x1.5 (cap), transients +25 (cap), glue +3 dB", changed (g));
+    const auto l = make (base, loud);
+    check (l.at ("limGain") == 3.0f && l.at ("limMb") == 2.0f && changed (l) == 2, "variation Loud: drive +2 dB, multiband Medium", changed (l));
+    Values strongMb = base; strongMb["limMb"] = 3.0f;
+    check (make (strongMb, loud).at ("limMb") == 3.0f, "variation Loud keeps a stronger multiband setting", 0);
+    const auto w = make (base, warm);
+    check (w.at ("satOn") == 1.0f && w.at ("satDrive") == 3.0f && w.at ("satMix") == 100.0f && w.at ("satWarmth") == 40.0f
+           && w.at ("eqOn") == 1.0f && w.at ("lowShelfDb") == 12.0f && w.at ("highShelfDb") == -12.0f && w.at ("limGain") == 1.0f,
+           "variation Warm: saturation on (3 dB, warmth 40 %), shelves +1 / -1 dB within range, loudness untouched", changed (w));
+    Values satAlready = base; satAlready["satOn"] = 1.0f;
+    check (make (satAlready, warm).at ("satDrive") == 9.0f, "variation Warm keeps an existing saturation drive", 0);
+}
+
+// Low-end balance meter: pink noise reads balanced; boosting or cutting the lows changes the verdict.
+static void testLowEndMeter()
+{
+    const double fs = 48000.0;
+    auto measure = [&] (double shelfDb, double& sub, double& upper)
+    {
+        LowEndMeter m; m.prepare (fs);
+        Svf sh; sh.setup (Svf::Type::lowShelf, 100.0, 0.7071, shelfDb, fs);
+        std::mt19937 rng (7); std::normal_distribution<double> nd;
+        double b[7] {};
+        for (int i = 0; i < (int) fs * 10; ++i)
+        {
+            const double w = nd (rng); // Paul Kellet's pink noise filter
+            b[0] = 0.99886 * b[0] + w * 0.0555179; b[1] = 0.99332 * b[1] + w * 0.0750759; b[2] = 0.96900 * b[2] + w * 0.1538520;
+            b[3] = 0.86650 * b[3] + w * 0.3104856; b[4] = 0.55000 * b[4] + w * 0.5329522; b[5] = -0.7616 * b[5] - w * 0.0168980;
+            const double pink = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362) * 0.05;
+            b[6] = w * 0.115926;
+            const double x = sh.process (pink);
+            m.process (x, x);
+        }
+        sub = m.subDb(); upper = m.upperDb();
+        return lowend::evaluate (sub, upper, targets::notSet);
+    };
+    double s0, u0, s1, u1, s2, u2;
+    const auto v0 = measure (0.0, s0, u0), v1 = measure (8.0, s1, u1), v2 = measure (-8.0, s2, u2);
+    std::printf ("       (pink: sub %.1f / upper %.1f dB; +8 dB shelf: %.1f / %.1f; -8 dB shelf: %.1f / %.1f)\n", s0, u0, s1, u1, s2, u2);
+    // Pink noise has equal energy per octave: 1.58 oct of sub and 1.74 oct of upper bass vs 6.6 oct above 200 Hz = about -6 dB each.
+    // The LR4 bands sum to flat amplitude, not flat power (-3 dB power at each crossover), so the narrow 60-200 Hz band reads
+    // about 2 dB low; the verdict windows allow for it.
+    check (std::abs (s0 + 6.2) < 1.5 && std::abs (u0 + 5.8) < 3.0, "low-end meter: pink noise sub / upper bass near -6 dB (sub dB)", s0);
+    check (v0 == lowend::balanced, "low-end meter: pink noise reads balanced", (double) v0);
+    check (v1 == lowend::heavy || v1 == lowend::subHeavy, "low-end meter: +8 dB low shelf reads heavy / sub-heavy", (double) v1);
+    check (v2 == lowend::light || v2 == lowend::littleSub, "low-end meter: -8 dB low shelf reads light / little sub", (double) v2);
+    check (lowend::evaluate (2.0, 2.0, targets::edm) == lowend::balanced && lowend::evaluate (2.0, 2.0, targets::acoustic) == lowend::heavy,
+           "low-end meter: genre windows (heavy low end fine for club, too much for acoustic)", 0);
+}
+
+// Reference playback: bit-exact when off, loudness-matched and click-free when on, follows the song position,
+// resamples, and frees replaced tracks only after the audio thread is done with them.
+static void testReferencePlayer()
+{
+    const double fs = 48000.0;
+    auto makeSine = [] (double sr, double f, double amp, double secs)
+    {
+        auto t = std::make_unique<ReferenceTrack>();
+        t->sampleRate = sr;
+        const size_t n = (size_t) (sr * secs);
+        t->l.resize (n); t->r.resize (n);
+        for (size_t i = 0; i < n; ++i) t->l[i] = t->r[i] = (float) (amp * std::sin (2 * kPi * f / sr * (double) i));
+        t->measureLoudness();
+        return t;
+    };
+    auto ref = makeSine (fs, 1000.0, 0.25, 4.0);
+    // 1. Off: untouched.
+    {
+        ReferencePlayer p; p.prepare (fs);
+        std::vector<double> L (512, 0.3), R (512, -0.2);
+        p.process (L.data(), R.data(), 512, ref.get(), 0.0, -1, false);
+        bool same = true;
+        for (int i = 0; i < 512; ++i) same = same && L[(size_t) i] == 0.3 && R[(size_t) i] == -0.2;
+        check (same, "reference player off: output untouched (bit-exact)", 0);
+    }
+    // 2. On: after the fade, only the reference is heard, scaled by the loudness-match gain; the switch has no click.
+    {
+        ReferencePlayer p; p.prepare (fs); p.setActive (true);
+        const double gainDb = -6.0;
+        const int n = 256 * 188; // whole 256-sample blocks (~1 s)
+        std::vector<double> L ((size_t) n), R ((size_t) n);
+        for (int i = 0; i < n; ++i) L[(size_t) i] = R[(size_t) i] = 0.5 * std::sin (2 * kPi * 300.0 / fs * i);
+        double maxStep = 0.0;
+        for (int b = 0; b < n; b += 256) p.process (L.data() + b, R.data() + b, 256, ref.get(), gainDb, -1, false);
+        for (int i = 1; i < (int) (0.03 * fs); ++i) maxStep = std::max (maxStep, std::abs (L[(size_t) i] - L[(size_t) i - 1]));
+        double err = 0.0;
+        const double g = dbToGain (gainDb);
+        for (int i = n / 2; i < n; ++i) err = std::max (err, std::abs (L[(size_t) i] - g * ref->l[(size_t) i % ref->length()]));
+        check (err < 1.0e-6, "reference player on: reference x loudness gain after the fade (max error)", err);
+        // The largest step of a 300 Hz 0.5 sine is 0.0196 and of the 1 kHz reference 0.016; a click would be far bigger.
+        check (maxStep < 0.03, "reference player switch: 20 ms crossfade, no click (largest sample step)", maxStep);
+        p.setActive (false);
+        for (int b = 0; b < (int) (0.05 * fs); b += 256) p.process (L.data(), R.data(), 256, ref.get(), gainDb, -1, false);
+        check (! p.isAudible(), "reference player off again: fully faded out after 20 ms", 0);
+    }
+    // 3. Follows the host position (looping), and plays a 44.1 kHz file at the right pitch in a 48 kHz session.
+    {
+        ReferencePlayer p; p.prepare (fs); p.setActive (true);
+        std::vector<double> L (256), R (256);
+        p.process (L.data(), R.data(), 256, ref.get(), 0.0, (int64_t) (fs * 5.5), true); // 5.5 s into the song, 4 s loop
+        check (std::abs (p.getPositionSeconds (*ref) - (1.5 + 256 / fs)) < 1.0e-9, "reference player follows the song position, looping (s)",
+               p.getPositionSeconds (*ref));
+        auto r44 = makeSine (44100.0, 1000.0, 0.5, 2.0);
+        ReferencePlayer q; q.prepare (fs); q.setActive (true);
+        const int n = 256 * 188; // whole 256-sample blocks (~1 s)
+        std::vector<double> a ((size_t) n, 0.0), b ((size_t) n, 0.0);
+        for (int i = 0; i < n; i += 256) q.process (a.data() + i, b.data() + i, 256, r44.get(), 0.0, -1, false);
+        int crossings = 0;
+        for (int i = n / 2 + 1; i < n; ++i) if (a[(size_t) i - 1] < 0.0 && a[(size_t) i] >= 0.0) ++crossings;
+        check (std::abs (crossings - 500) <= 1, "reference player resamples: a 44.1 kHz 1 kHz tone plays at 1 kHz at 48 kHz (crossings in 0.5 s)", crossings);
+        // A full-scale 1 kHz sine in one channel reads -3.01 LUFS; the same in both channels adds 3 dB.
+        check (std::abs (ref->integratedLufs - gainToDb (0.25)) < 0.3, "reference loudness measured (1 kHz sine on both channels, LUFS)", ref->integratedLufs);
+    }
+    // 4. Hand-off: a replaced track is freed only after the audio thread has finished two blocks.
+    {
+        ReferenceSlot slot;
+        slot.publish (makeSine (fs, 100.0, 0.1, 0.1));
+        slot.publish (makeSine (fs, 200.0, 0.1, 0.1));
+        slot.collectGarbage();
+        const bool keptWhileAudioMayUseIt = slot.pendingFrees() == 1;
+        slot.acquire(); slot.blockDone();
+        slot.acquire(); slot.blockDone();
+        slot.collectGarbage();
+        check (keptWhileAudioMayUseIt && slot.pendingFrees() == 0 && slot.hasTrack(), "reference hand-off: old track freed on the message thread after 2 blocks", 0);
+    }
+}
+
+// High sample rates: the true-peak detector evaluates a coarser grid (8x at 96 kHz, 4x at 192 kHz),
+// which is just as fine in absolute time; its worst-case underestimate must stay small.
+static void testTruePeakHighRates()
+{
+    for (double fs : { 96000.0, 192000.0 })
+    {
+        double worstCoarse = 0.0, worstFull = 0.0;
+        for (double f = 997.0; f < 0.2 * fs; f *= 1.37) // up to 19 / 38 kHz: well above the audio band
+            for (double ph : { 0.1, 0.77, 1.9, 2.6 })
+            {
+                TruePeakDetector coarse, full;
+                coarse.setStride (TruePeakDetector::strideFor (fs));
+                double pc = 0.0, pf = 0.0;
+                for (int i = 0; i < 4000; ++i)
+                {
+                    const double x = std::sin (2 * kPi * f / fs * i + ph);
+                    pc = std::max (pc, coarse.process (x));
+                    pf = std::max (pf, full.process (x));
+                }
+                worstCoarse = std::max (worstCoarse, -gainToDb (pc));
+                worstFull = std::max (worstFull, -gainToDb (pf));
+            }
+        std::printf ("       (%.0f kHz: worst true-peak underestimate %.4f dB coarse grid, %.4f dB full 16x)\n", fs / 1000.0, worstCoarse, worstFull);
+        check (worstCoarse < 0.05, fs > 100000.0 ? "true peak at 192 kHz, 4x grid: worst underestimate (dB)"
+                                                 : "true peak at 96 kHz, 8x grid: worst underestimate (dB)", worstCoarse);
+    }
+    TruePeakDetector d;
+    check (TruePeakDetector::strideFor (44100.0) == 1 && TruePeakDetector::strideFor (48000.0) == 1 && TruePeakDetector::strideFor (88200.0) == 2
+           && TruePeakDetector::strideFor (192000.0) == 4, "true-peak grid: full 16x at 44.1 / 48 kHz, 8x at 88.2 / 96, 4x at 176.4 / 192", 0);
+}
+
+// Genre tonal range built from measured songs (no shipped numbers).
+static void testTonalTargets()
+{
+    using namespace mb::tonal;
+    const int n = 240;
+    auto curve = [&] (double tiltDbPerOct, double level, double airDb, double lowDb)
+    {
+        std::vector<float> c ((size_t) n);
+        for (int i = 0; i < n; ++i)
+        {
+            const double f = curveFreq (i, n);
+            c[(size_t) i] = (float) (level + tiltDbPerOct * std::log2 (f / 1000.0) + (f > 6000.0 ? airDb : 0.0) + (f < 120.0 ? lowDb : 0.0));
+        }
+        return c;
+    };
+    std::vector<Points> songs;
+    for (double tilt : { -1.0, -0.6, -0.8, -1.2 })
+    {
+        Points pts {};
+        sample (curve (tilt, -30.0 + 4.0 * tilt, 0.0, 0.0), pts); // levels differ: the range must ignore loudness
+        songs.push_back (pts);
+    }
+    Points few {};
+    check (! build ({ songs[0], songs[1] }).valid(), "tonal range: refuses fewer than 3 songs", 2);
+    const auto pr = build (songs);
+    check (pr.valid() && pr.songs == 4, "tonal range: built from 4 songs", pr.songs);
+    double minSpread = 99.0;
+    for (auto v : pr.spread) minSpread = std::min (minSpread, (double) v);
+    check (minSpread >= 1.5 - 1e-6, "tonal range: spread never below the 1.5 dB floor", minSpread);
+
+    Points typical {};
+    sample (curve (-0.9, -12.0, 0.0, 0.0), typical);
+    const auto vIn = evaluate (typical, pr);
+    check (vIn.region < 0, "tonal range: a typical song (any loudness) reads inside", vIn.excessDb);
+
+    Points bright {};
+    sample (curve (-0.9, -20.0, 7.0, 0.0), bright);
+    const auto vAir = evaluate (bright, pr);
+    std::printf ("       (+7 dB above 6 kHz: \"%s\")\n", text (vAir).c_str());
+    check (vAir.region == air && vAir.excessDb > 1.5, "tonal range: +7 dB air reads 'Air above'", vAir.excessDb);
+
+    Points thin {};
+    sample (curve (-0.9, -20.0, 0.0, -9.0), thin);
+    const auto vLow = evaluate (thin, pr);
+    check (vLow.region == lows && vLow.excessDb < -2.0, "tonal range: -9 dB lows reads 'Lows below'", vLow.excessDb);
+
+    const auto back = fromString (toString (pr));
+    double maxErr = 0.0;
+    for (int p = 0; p < kPoints; ++p)
+        maxErr = std::max ({ maxErr, (double) std::abs (back.centre[(size_t) p] - pr.centre[(size_t) p]), (double) std::abs (back.spread[(size_t) p] - pr.spread[(size_t) p]) });
+    check (back.valid() && back.songs == 4 && maxErr < 1e-3, "tonal range: save / load round trip (max error dB)", maxErr);
+    check (! fromString ("mbtonal 1 4 nonsense").valid() && ! fromString ("").valid(), "tonal range: a damaged file is ignored", 0);
+    (void) few;
+}
+
+// The stereo oversampler must be bit-identical to two mono Oversampler8x, at 2x, 4x and 8x.
+static void testStereoOversamplerExact()
+{
+    for (int stages = 1; stages <= 3; ++stages)
+    {
+        Oversampler8x ml, mr;
+        StereoOversampler st;
+        ml.setStages (stages); mr.setStages (stages); st.setStages (stages);
+        std::mt19937 rng (7 + stages);
+        std::normal_distribution<double> nd (0.0, 0.5);
+        auto fn = [] (double x) { return std::tanh (3.0 * x + 0.2); };
+        int mismatches = 0;
+        for (int i = 0; i < 20000; ++i)
+        {
+            const double xl = nd (rng), xr = nd (rng);
+            const double el = ml.process (xl, fn), er = mr.process (xr, fn);
+            double l = xl, r = xr;
+            st.process (l, r, [&fn] (double& a, double& b) { a = fn (a); b = fn (b); });
+            if (l != el || r != er) ++mismatches;
+        }
+        check (mismatches == 0, stages == 1 ? "stereo oversampler = two mono ones, bit for bit (2x)"
+                              : stages == 2 ? "stereo oversampler = two mono ones, bit for bit (4x)"
+                                            : "stereo oversampler = two mono ones, bit for bit (8x)", mismatches);
+    }
+}
+
 int main()
 {
     testHalfband();
@@ -1514,6 +2217,22 @@ int main()
     testPerBandWidth();
     testGlueStyles();
     testDynEqModes();
+    testPsrCrest();
+    testClipCurves();
+    testGenreTargets();
+    testPsychoDither();
+    testLowCutSlope();
+    testBandAudition();
+    testEqAutomationProducts();
+    testDynShelvesAndDetect();
+    testMultibandLimiter();
+    testMultibandInChain();
+    testVariations();
+    testLowEndMeter();
+    testReferencePlayer();
+    testTruePeakHighRates();
+    testTonalTargets();
+    testStereoOversamplerExact();
     std::printf (failures ? "\n%d FAILURE(S)\n" : "\nALL TESTS PASSED\n", failures);
     return failures ? 1 : 0;
 }

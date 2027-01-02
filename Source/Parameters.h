@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "dsp/MasterChain.h"
+#include "dsp/Targets.h"
 #include <map>
 
 namespace mbp
@@ -9,8 +10,17 @@ using APVTS = juce::AudioProcessorValueTreeState;
 
 inline const juce::StringArray lookaheadChoices { "0.5 ms", "1 ms", "2 ms", "3 ms", "5 ms" };
 inline constexpr double lookaheadMs[] { 0.5, 1.0, 2.0, 3.0, 5.0 };
-inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped" };
+inline const juce::StringArray ditherChoices { "Off", "24-bit TPDF", "16-bit TPDF", "16-bit shaped", "16-bit psychoacoustic" };
 inline const juce::StringArray msChoices { "Stereo", "Mid", "Side" };
+inline juce::StringArray genreChoices()
+{
+    juce::StringArray a;
+    for (int g = 0; g < mb::targets::numGenres; ++g) a.add (mb::targets::profile (g).name);
+    return a;
+}
+inline const juce::StringArray lowCutSlopeChoices { "24 dB", "12 dB" };
+inline const juce::StringArray limMbChoices { "Off", "Light", "Medium", "Strong" };
+inline const juce::StringArray clipCurveChoices { "Smooth", "Firm", "Warm" };
 inline const juce::StringArray limStyleChoices { "Classic", "Clean", "Punchy", "Loud" };
 
 // Values that sessions and presets saved before a parameter existed must get, so
@@ -22,6 +32,7 @@ inline const std::map<juce::String, float>& legacyValues()
 }
 inline const juce::StringArray glueStyleChoices { "Classic", "Smooth", "Punch" };
 inline const juce::StringArray dynDirChoices { "Cut", "Boost" };
+inline const juce::StringArray dynShapeChoices { "Bell", "Low shelf", "High shelf" };
 
 inline juce::NormalisableRange<float> freqRange (float lo, float hi)
 {
@@ -68,8 +79,8 @@ inline float parseValue (const juce::String& text)
 inline bool isGlobalParam (const juce::String& id)
 {
     static const juce::StringArray globals { "inGain", "limOn", "limGain", "limCeiling", "limRelease", "lookahead",
-                                             "autoRelease", "truePeak", "dither", "targetLufs", "liveMode", "dcFilter",
-                                             "limStyle", "limLink", "limTransients" };
+                                             "autoRelease", "truePeak", "dither", "targetLufs", "genre", "liveMode", "dcFilter",
+                                             "limStyle", "limLink", "limTransients", "limMb" };
     return globals.contains (id) || id.startsWith ("match");
 }
 inline juce::String paramIdForCopy (const juce::String& id, int copy)
@@ -109,6 +120,7 @@ inline APVTS::ParameterLayout createLayout()
     bo ("eqOn", "EQ On", true);
     bo ("lowCutOn", "Low Cut On", true);
     fl ("lowCutHz", "Low Cut Freq", freqRange (10.0f, 120.0f), 25.0f, "Hz");
+    ch ("lowCutSlope", "Low Cut Slope", lowCutSlopeChoices, 0);
     fl ("lowShelfHz", "Low Shelf Freq", freqRange (30.0f, 400.0f), 90.0f, "Hz");
     fl ("lowShelfDb", "Low Shelf Gain", { -12.0f, 12.0f, 0.01f }, 0.0f, "dB");
     fl ("lowMidHz", "Low Mid Freq", freqRange (80.0f, 2000.0f), 300.0f, "Hz");
@@ -166,6 +178,8 @@ inline APVTS::ParameterLayout createLayout()
         fl ("dyn" + String (b) + "Range", n + "Range", { -18.0f, 0.0f, 0.01f }, -4.0f, "dB");
         ch ("dyn" + String (b) + "Mode", n + "Mode", msChoices, 0);
         ch ("dyn" + String (b) + "Dir", n + "Direction", dynDirChoices, 0);
+        ch ("dyn" + String (b) + "Shape", n + "Shape", dynShapeChoices, 0);
+        fl ("dyn" + String (b) + "Detect", n + "Detect", { -3.0f, 3.0f, 0.01f }, 0.0f, "oct");
     }
     fl ("dynAttack", "Dyn Attack", skewed (0.1f, 100.0f, 5.0f), 5.0f, "ms");
     fl ("dynRelease", "Dyn Release", skewed (10.0f, 1000.0f, 120.0f), 120.0f, "ms");
@@ -191,6 +205,8 @@ inline APVTS::ParameterLayout createLayout()
     bo ("clipOn", "Clipper On", false);
     fl ("clipLevel", "Clip Level", { -6.0f, 3.0f, 0.01f }, 0.0f, "dB");
     fl ("clipSoft", "Clip Softness", { 0.0f, 100.0f, 0.1f }, 50.0f, "%");
+    ch ("clipCurve", "Clip Curve", clipCurveChoices, 0);
+    fl ("clipAsym", "Clip Asymmetry", { 0.0f, 100.0f, 0.1f }, 0.0f, "%");
 
     bo ("limOn", "Limiter On", true);
     fl ("limGain", "Limiter Drive", { 0.0f, 24.0f, 0.01f }, 0.0f, "dB");
@@ -203,8 +219,10 @@ inline APVTS::ParameterLayout createLayout()
     ch ("limStyle", "Limiter Style", limStyleChoices, 1);
     fl ("limLink", "Stereo Link", { 0.0f, 100.0f, 1.0f }, 100.0f, "%");
     fl ("limTransients", "Transients", { 0.0f, 100.0f, 1.0f }, 0.0f, "%");
+    ch ("limMb", "Multiband Limiting", limMbChoices, 0);
 
     fl ("targetLufs", "Target Loudness", { -24.0f, -5.0f, 0.1f }, -14.0f, "LUFS");
+    ch ("genre", "Genre", genreChoices(), 0);
     bo ("liveMode", "Live Mode", false);
     bo ("dcFilter", "DC Filter", true);
     }
@@ -228,7 +246,7 @@ public:
             return p;
         };
         inGain = r ("inGain");
-        eqOn = r ("eqOn"); lowCutOn = r ("lowCutOn"); lowCutHz = r ("lowCutHz");
+        eqOn = r ("eqOn"); lowCutOn = r ("lowCutOn"); lowCutHz = r ("lowCutHz"); lowCutSlope = r ("lowCutSlope");
         lowShelfHz = r ("lowShelfHz"); lowShelfDb = r ("lowShelfDb");
         lowMidHz = r ("lowMidHz"); lowMidDb = r ("lowMidDb"); lowMidQ = r ("lowMidQ");
         highMidHz = r ("highMidHz"); highMidDb = r ("highMidDb"); highMidQ = r ("highMidQ");
@@ -242,6 +260,8 @@ public:
             dynRange[(size_t) b] = r ("dyn" + juce::String (b) + "Range");
             dynMode[(size_t) b] = r ("dyn" + juce::String (b) + "Mode");
             dynDir[(size_t) b] = r ("dyn" + juce::String (b) + "Dir");
+            dynShape[(size_t) b] = r ("dyn" + juce::String (b) + "Shape");
+            dynDetect[(size_t) b] = r ("dyn" + juce::String (b) + "Detect");
         }
         matchOn = r ("matchOn"); matchAmount = r ("matchAmount");
         for (int i = 0; i < mb::MatchEq::kBands; ++i) matchGain[(size_t) i] = r ("match" + juce::String (i));
@@ -260,11 +280,11 @@ public:
         compAttack = r ("compAttack"); compRelease = r ("compRelease"); compKnee = r ("compKnee");
         compMakeup = r ("compMakeup"); compMix = r ("compMix"); compScHpf = r ("compScHpf");
         satOn = r ("satOn"); satDrive = r ("satDrive"); satWarmth = r ("satWarmth"); satMix = r ("satMix");
-        clipOn = r ("clipOn"); clipLevel = r ("clipLevel"); clipSoft = r ("clipSoft");
+        clipOn = r ("clipOn"); clipLevel = r ("clipLevel"); clipSoft = r ("clipSoft"); clipCurve = r ("clipCurve"); clipAsym = r ("clipAsym");
         limOn = r ("limOn"); limGain = r ("limGain"); limCeiling = r ("limCeiling"); limRelease = r ("limRelease");
         lookahead = r ("lookahead"); autoRelease = r ("autoRelease"); truePeak = r ("truePeak"); dither = r ("dither");
         liveMode = r ("liveMode"); dcFilter = r ("dcFilter");
-        limStyle = r ("limStyle"); limLink = r ("limLink"); limTransients = r ("limTransients");
+        limStyle = r ("limStyle"); limLink = r ("limLink"); limTransients = r ("limTransients"); limMb = r ("limMb");
     }
 
     void read (mb::ChainParams& p) const noexcept
@@ -272,7 +292,7 @@ public:
         auto g = [] (const std::atomic<float>* a) { return (double) a->load (std::memory_order_relaxed); };
         auto b = [] (const std::atomic<float>* a) { return a->load (std::memory_order_relaxed) > 0.5f; };
         p.inputGainDb = g (inGain);
-        p.eqOn = b (eqOn); p.lowCutOn = b (lowCutOn); p.lowCutHz = g (lowCutHz);
+        p.eqOn = b (eqOn); p.lowCutOn = b (lowCutOn); p.lowCutHz = g (lowCutHz); p.lowCutSlope = (int) std::lround (g (lowCutSlope));
         p.lowShelfHz = g (lowShelfHz); p.lowShelfDb = g (lowShelfDb);
         p.lowMidHz = g (lowMidHz); p.lowMidDb = g (lowMidDb); p.lowMidQ = g (lowMidQ);
         p.highMidHz = g (highMidHz); p.highMidDb = g (highMidDb); p.highMidQ = g (highMidQ);
@@ -286,6 +306,8 @@ public:
             p.dynThreshDb[i] = g (dynThresh[i]); p.dynRangeDb[i] = g (dynRange[i]);
             p.dynMode[i] = juce::jlimit (0, 2, (int) std::lround (g (dynMode[i])));
             p.dynBelow[i] = std::lround (g (dynDir[i])) == 1;
+            p.dynShape[i] = juce::jlimit (0, 2, (int) std::lround (g (dynShape[i])));
+            p.dynDetectOct[i] = std::abs (g (dynDetect[i])) < 0.005 ? 0.0 : (double) g (dynDetect[i]); // snap to "the band itself"
         }
         p.matchOn = b (matchOn); p.matchAmount = g (matchAmount) * 0.01;
         for (size_t i = 0; i < (size_t) mb::MatchEq::kBands; ++i) p.matchGainsDb[i] = g (matchGain[i]);
@@ -306,6 +328,7 @@ public:
         p.compMakeupDb = g (compMakeup); p.compMix = g (compMix) * 0.01; p.compScHpfHz = g (compScHpf);
         p.satOn = b (satOn); p.satDriveDb = g (satDrive); p.satWarmth = g (satWarmth) * 0.01; p.satMix = g (satMix) * 0.01;
         p.clipOn = b (clipOn); p.clipLevelDb = g (clipLevel); p.clipSoftness = g (clipSoft) * 0.01;
+        p.clipCurve = juce::jlimit (0, 2, (int) std::lround (g (clipCurve))); p.clipAsym = g (clipAsym) * 0.01;
         p.limOn = b (limOn); p.limGainDb = g (limGain); p.limCeilingDb = g (limCeiling); p.limReleaseMs = g (limRelease);
         p.lookaheadMs = lookaheadMs[juce::jlimit (0, 4, (int) std::lround (g (lookahead)))];
         p.autoRelease = b (autoRelease); p.truePeak = b (truePeak);
@@ -313,21 +336,26 @@ public:
         p.liveMode = b (liveMode);
         p.dcFilter = b (dcFilter);
         p.limStyle = juce::jlimit (0, 3, (int) std::lround (g (limStyle)));
+        {
+            static constexpr double mbAmount[] { 0.0, 0.4, 0.75, 1.0 };
+            const int m = juce::jlimit (0, 3, (int) std::lround (g (limMb)));
+            p.limMbOn = m > 0; p.limMbAmount = mbAmount[m];
+        }
         p.limLink = g (limLink) * 0.01; p.limTransients = g (limTransients) * 0.01;
     }
 
 private:
     using P = std::atomic<float>*;
-    P inGain, eqOn, lowCutOn, lowCutHz, lowShelfHz, lowShelfDb, lowMidHz, lowMidDb, lowMidQ, highMidHz, highMidDb, highMidQ,
+    P inGain, eqOn, lowCutOn, lowCutHz, lowCutSlope, lowShelfHz, lowShelfDb, lowMidHz, lowMidDb, lowMidQ, highMidHz, highMidDb, highMidQ,
       highShelfHz, highShelfDb, stereoOn, width, monoBassOn, monoBassHz, mbOn, xoverLow, xoverHigh, mbAttack, mbRelease,
       compOn, compThresh, compRatio, compAttack, compRelease, compKnee, compMakeup, compMix, compScHpf, satOn, satDrive,
       satWarmth, satMix, limOn, limGain, limCeiling, limRelease, lookahead, autoRelease, truePeak, dither;
     std::array<P, 3> bandThresh {}, bandRatio {}, bandGain {};
-    P clipOn, clipLevel, clipSoft, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients;
+    P clipOn, clipLevel, clipSoft, clipCurve, clipAsym, matchOn, matchAmount, liveMode, dcFilter, limStyle, limLink, limTransients, limMb;
     P lowWidth, midWidth, highWidth, safeWidth;
     std::array<P, (size_t) mb::MatchEq::kBands> matchGain {};
     P eqMode, mbMode, dynOn, dynAttack, dynRelease, compAutoRel, compAutoMakeup;
-    std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {}, dynMode {}, dynDir {};
+    std::array<P, 2> dynHz {}, dynQ {}, dynThresh {}, dynRange {}, dynMode {}, dynDir {}, dynShape {}, dynDetect {};
     P compStyle;
 };
 // Tooltip text for every control.
@@ -339,6 +367,7 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "eqOn", "EQ on/off (click-free crossfade)." },
         { "lowCutOn", "24 dB/oct low cut that removes sub-sonic rumble eating limiter headroom." },
         { "lowCutHz", "Low cut corner frequency. 20-30 Hz is typical for music." },
+        { "lowCutSlope", "How steeply the Low Cut removes rumble. 24 dB/oct is the most thorough; 12 dB/oct is gentler and shifts the timing of the deep bass less (less phase shift), for a tighter-sounding low end." },
         { "lowShelfHz", "Low shelf corner frequency." }, { "lowShelfDb", "Low shelf gain. Keep moves small (+/-1-2 dB)." },
         { "lowMidHz", "Low-mid bell frequency (mud lives around 200-400 Hz)." }, { "lowMidDb", "Low-mid bell gain." },
         { "lowMidQ", "Low-mid bell width. Lower Q = broader." },
@@ -373,6 +402,8 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "clipOn", "Soft clipper before the limiter (4x oversampled). Shaves the sharpest peaks so the limiter works less: louder for the same amount of audible limiting." },
         { "clipLevel", "Clip threshold relative to the limiter ceiling. 0 dB clips right at the ceiling; lower values clip harder." },
         { "clipSoft", "Knee width. 0 % is a hard clip (brightest), 100 % is the gentlest curve." },
+        { "clipCurve", "Shape of the knee. Smooth: the classic soft clip. Firm: stays clean longer and reaches the threshold exactly; more transparent, a bit edgier when pushed. Warm: starts rounding off earlier and more gently; richer, more analogue." },
+        { "clipAsym", "Clips the negative half earlier than the positive half (up to 6 dB). Adds even harmonics, a warmer tube-like colour. The DC filter removes the offset this creates. 0 % = symmetric." },
         { "limOn", "Limiter on/off." }, { "limGain", "Drives the mix into the limiter. This is your loudness control." },
         { "limCeiling", "Maximum true-peak output level. -1 dBTP for masters around -14 LUFS; -2 dBTP if the master is louder than -14 LUFS, because lossy streaming encoders push loud masters' peaks up by about 1 dB." },
         { "dcFilter", "Removes DC offset (a constant shift of the waveform that wastes limiter headroom) just before the limiter. 3 Hz, leave on." },
@@ -381,11 +412,13 @@ inline juce::String tooltipFor (const juce::String& idIn)
         { "autoRelease", "Program-dependent limiter release: adapts to the music. Off = the Release knob exactly." },
         { "limStyle", "Limiter character. Clean: the most transparent, with almost no bass distortion. Punchy: faster recovery and sharper drums. Loud: loudest and densest, with more distortion. Classic: the limiter from Master Blaster 1.6 and earlier." },
         { "limLink", "How much the left and right channels are limited together. 100 % keeps the stereo image rock steady; lower values are a little louder and wider but the image can shift on one-sided hits." },
+        { "limMb", "Limits low, mid and high separately before the final limiter, so a loud kick or bass turns down mainly the low end instead of ducking the hi-hats and vocal with it. Light / Medium / Strong set how much the bands take over. Adds the lookahead to the latency while on; off in Live mode." },
         { "limTransients", "Keeps more of each drum hit's attack by turning it down later and faster. Punchier, but a little more distortion on bass-heavy material. The ceiling is still guaranteed." },
         { "truePeak", "Detect inter-sample (true) peaks with 16x interpolation." },
-        { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither." },
+        { "dither", "Only when rendering to 16-bit (or 24-bit fixed point) and your DAW doesn't dither. 16-bit psychoacoustic moves the noise away from the frequencies the ear hears best (quietest-sounding; 44.1/48 kHz, other rates use 16-bit shaped)." },
         { "liveMode", "Live mode: lowest latency (about 0.5 ms) for tracking or performing through the master bus. Uses a sample-peak limiter (inter-sample peaks aren't caught) and turns off oversampling. Switch it off before exporting." },
         { "targetLufs", "Integrated loudness target for Auto Match. Streaming: -14, Apple: -16, broadcast: -23." },
+        { "genre", "The music's genre. Used to check whether the master's dynamics (PLR and LRA) are in the usual range for that style. Changes no sound." },
     };
     if (auto it = tips.find (id); it != tips.end()) return it->second;
     if (id.startsWith ("band"))
@@ -402,6 +435,8 @@ inline juce::String tooltipFor (const juce::String& idIn)
         if (id.endsWith ("Thresh")) return "The band starts cutting when its level passes this threshold.";
         if (id.endsWith ("Range")) return "The most this band may cut (or boost, with Boost below).";
         if (id.endsWith ("Mode")) return "Work on both channels (Stereo), only the centre (Mid) or only the sides (Side). Side is handy for harshness or mud that lives only in the stereo edges.";
+        if (id.endsWith ("Shape")) return "Bell: works on a band around Freq (width from Q). Low shelf: works on everything below Freq; High shelf: everything above it. The shelves are gentle (6 dB/oct) and ignore Q.";
+        if (id.endsWith ("Detect")) return "Where the band listens, in octaves from its Freq. 0 = the band itself (normal). Example: a 200 Hz band with Detect -1.7 oct listens at about 60 Hz, so it thins the low mids only while the kick hits.";
         if (id.endsWith ("Dir")) return "Cut: turn the band down while it is louder than the threshold. Boost: lift the band (by up to the Range amount) while it is quieter than the threshold.";
     }
     return {};

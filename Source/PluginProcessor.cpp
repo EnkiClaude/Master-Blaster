@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "dsp/Variations.h"
 #include "PluginEditor.h"
 
 MasterBlasterProcessor::MasterBlasterProcessor()
@@ -32,6 +33,7 @@ void MasterBlasterProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     chain.setParams (params, &params2);
     chain.prepare (sampleRate);
     scratch.setSize (2, juce::jmax (512, samplesPerBlock), false, true, false);
+    refPlayer.prepare (sampleRate);
     setLatencySamples (chain.getLatencySamples());
 }
 
@@ -62,6 +64,9 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
         previewGainDb.store ((float) params.previewGainDb, std::memory_order_relaxed);
     }
     params.listen = listenSlot.load (std::memory_order_relaxed);
+    params.auditionHz = auditionHz.load (std::memory_order_relaxed);
+    params.auditionQ = auditionQ.load (std::memory_order_relaxed);
+    params.auditionKind = auditionKind.load (std::memory_order_relaxed);
     chain.setParams (params, &params2);
     if (chain.applyLookaheadIfChanged()) setLatencySamples (chain.getLatencySamples());
 
@@ -116,6 +121,32 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
         scopeWrite.store (sw, std::memory_order_release);
     }
 
+    // Reference playback (monitoring only): after the meters, the analyzer and the streaming preview.
+    {
+        const auto* ref = referenceSlot.acquire();
+        refPlayer.setActive (referenceOn.load (std::memory_order_relaxed));
+        double gainDb = 0.0;
+        if (ref != nullptr && ref->integratedLufs > -69.0)
+        {
+            const auto& cm = chain.getMeters();
+            const double master = cm.integrated > -69.0 ? cm.integrated : cm.shortTerm > -69.0 ? cm.shortTerm : ref->integratedLufs;
+            gainDb = master - ref->integratedLufs + params.previewGainDb;
+        }
+        int64_t hostPos = -1;
+        bool playing = false;
+        if (auto* ph = getPlayHead())
+            if (auto info = ph->getPosition())
+            {
+                playing = info->getIsPlaying();
+                if (auto t = info->getTimeInSamples()) hostPos = *t;
+            }
+        auto* L = buffer.getWritePointer (0);
+        auto* R = numCh > 1 ? buffer.getWritePointer (1) : L;
+        refPlayer.process (L, R, n, ref, gainDb, hostPos, playing);
+        referenceAudibleFlag.store (refPlayer.isAudible(), std::memory_order_relaxed);
+        referenceSlot.blockDone();
+    }
+
     const auto& m = chain.getMeters();
     meters.inPeak.store ((float) m.inPeakDb);
     meters.outPeak.store ((float) m.outPeakDb);
@@ -129,6 +160,10 @@ void MasterBlasterProcessor::process (juce::AudioBuffer<T>& buffer)
     meters.loudnessRange.store ((float) m.loudnessRange);
     meters.momentaryMax.store ((float) m.momentaryMax);
     meters.shortTermMax.store ((float) m.shortTermMax);
+    meters.psr.store ((float) m.psr); meters.psrMin.store ((float) m.psrMin); meters.crest.store ((float) m.crest);
+    meters.psrValid.store (m.psrValid);
+    for (int b = 0; b < 3; ++b) meters.limBandGr[(size_t) b].store ((float) m.limBandGrDb[(size_t) b]);
+    meters.lowSubDb.store ((float) m.lowSubDb); meters.lowUpperDb.store ((float) m.lowUpperDb); meters.lowValid.store (m.lowValid);
     meters.measuredSeconds.store ((float) m.measuredSeconds);
     // Loudness history: one entry per new 100 ms block
     if (m.loudnessBlocks < lastLoudnessBlock) lastLoudnessBlock = m.loudnessBlocks; // meter was reset
@@ -310,6 +345,40 @@ juce::File MasterBlasterProcessor::userPresetFolder()
         .getChildFile ("Master Blaster").getChildFile ("Presets");
 }
 
+juce::File MasterBlasterProcessor::tonalRangeFile (int genre)
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+        .getChildFile ("Master Blaster").getChildFile ("Genre ranges")
+        .getChildFile (juce::File::createLegalFileName (mb::targets::profile (genre).name) + ".txt");
+}
+
+// First line: the range; the rest: the names of the songs it was measured from.
+mb::tonal::Profile MasterBlasterProcessor::loadTonalRange (int genre)
+{
+    if (genre <= mb::targets::notSet || genre >= mb::targets::numGenres) return {};
+    juce::StringArray lines;
+    lines.addLines (tonalRangeFile (genre).loadFileAsString());
+    return lines.isEmpty() ? mb::tonal::Profile {} : mb::tonal::fromString (lines[0].toStdString());
+}
+
+juce::StringArray MasterBlasterProcessor::tonalRangeSongs (int genre)
+{
+    juce::StringArray lines;
+    lines.addLines (tonalRangeFile (genre).loadFileAsString());
+    lines.remove (0);
+    lines.removeEmptyStrings();
+    return lines;
+}
+
+bool MasterBlasterProcessor::saveTonalRange (int genre, const mb::tonal::Profile& pr, const juce::StringArray& songNames)
+{
+    if (genre <= mb::targets::notSet || genre >= mb::targets::numGenres) return false;
+    const auto f = tonalRangeFile (genre);
+    if (! pr.valid()) return f.deleteFile();
+    if (! f.getParentDirectory().createDirectory()) return false;
+    return f.replaceWithText (juce::String (mb::tonal::toString (pr)) + "\n" + songNames.joinIntoString ("\n") + "\n");
+}
+
 juce::Array<juce::File> MasterBlasterProcessor::getUserPresets() const
 {
     auto files = userPresetFolder().findChildFiles (juce::File::findFiles, false, "*.mbpreset");
@@ -392,10 +461,41 @@ void MasterBlasterProcessor::selectSnapshot (int slot)
     activeSnapshot = slot;
 }
 
+void MasterBlasterProcessor::fillStartingPoints()
+{
+    mb::variations::Values base;
+    for (const auto& [id, v] : currentValues()) base[id.toStdString()] = v;
+    const auto order = getChainOrder();
+    for (int k = 0; k < mb::variations::numKinds; ++k)
+    {
+        std::map<juce::String, float> values;
+        for (const auto& [id, v] : mb::variations::make (base, k)) values[juce::String (id)] = v;
+        auto o = order;
+        if (k == mb::variations::warm)
+        {
+            // Warm needs the EQ and Saturate in the chain: put back any that were removed.
+            auto has = [&o] (int m) { return std::find (o.begin(), o.end(), m) != o.end(); };
+            if (! has (mb::modEq)) o.insert (o.begin(), mb::modEq);
+            if (! has (mb::modSat))
+            {
+                auto clip = std::find (o.begin(), o.end(), (int) mb::modClip);
+                o.insert (clip, mb::modSat);
+            }
+        }
+        auto t = valuesToTree (values);
+        t.setProperty ("__chainOrder", orderToString (o), nullptr);
+        snapshots[(size_t) k] = t;
+        snapshotLabels[(size_t) k] = mb::variations::name (k);
+    }
+    activeSnapshot = 0; // A = Balanced = the live settings
+}
+
 juce::ValueTree MasterBlasterProcessor::snapshotsToTree() const
 {
     juce::ValueTree t ("Snapshots");
     t.setProperty ("active", activeSnapshot, nullptr);
+    for (int i = 0; i < 4; ++i)
+        if (snapshotLabels[(size_t) i].isNotEmpty()) t.setProperty ("label" + juce::String (i), snapshotLabels[(size_t) i], nullptr);
     for (int i = 0; i < 4; ++i)
     {
         // The active slot always holds the live settings.
@@ -408,9 +508,11 @@ juce::ValueTree MasterBlasterProcessor::snapshotsToTree() const
 void MasterBlasterProcessor::snapshotsFromTree (const juce::ValueTree& t)
 {
     for (auto& s : snapshots) s = {};
+    for (auto& l : snapshotLabels) l = {};
     activeSnapshot = 0;
     if (! t.isValid()) return;
     activeSnapshot = juce::jlimit (0, 3, (int) t.getProperty ("active", 0));
+    for (int i = 0; i < 4; ++i) snapshotLabels[(size_t) i] = t.getProperty ("label" + juce::String (i), "").toString();
     for (auto child : t)
     {
         const int slot = child.getProperty ("slot", -1);
@@ -485,7 +587,19 @@ juce::String MasterBlasterProcessor::loudnessReport() const
       << "Max momentary (0.4 s): " << f (meters.momentaryMax.load(), 1, "LUFS") << "\n"
       << "Loudness range (LRA):  " << (integrated > -69.0f ? juce::String (meters.loudnessRange.load(), 1) + " LU" : juce::String ("--")) << "\n"
       << "True peak (max):       " << (tp > -100.0f ? juce::String (tp, 1) + " dBTP" : juce::String ("--")) << "\n"
-      << "Peak to loudness (PLR):" << (integrated > -69.0f && tp > -100.0f ? juce::String (tp - integrated, 1) + " dB" : juce::String ("--")) << "\n\n"
+      << "Peak to loudness (PLR):" << (integrated > -69.0f && tp > -100.0f ? juce::String (tp - integrated, 1) + " dB" : juce::String ("--")) << "\n"
+      << "Lowest PSR (3 s):      " << (meters.psrValid.load() ? juce::String (meters.psrMin.load(), 1) + " dB" : juce::String ("--"))
+      << (meters.psrValid.load() && meters.psrMin.load() < 6.0f ? "  (very dense: the loudest part is heavily limited)" : "") << "\n"
+      << [&]
+         {
+             const int genre = (int) std::lround (val ("genre"));
+             if (genre <= 0) return juce::String();
+             const auto z = mb::targets::evaluate (genre, integrated > -69.0f && tp > -100.0f ? tp - integrated : -100.0,
+                                                   integrated > -69.0f && meters.measuredSeconds.load() >= 30.0f ? (double) meters.loudnessRange.load() : -100.0);
+             return "Genre:                 " + juce::String (mb::targets::profile (genre).name)
+                    + (z.text.empty() ? juce::String() : "  (" + juce::String (z.text) + ")") + "\n";
+         }()
+      << "Crest factor (3 s):    " << (meters.psrValid.load() ? juce::String (meters.crest.load(), 1) + " dB" : juce::String ("--")) << "\n\n"
       << "Ceiling:               " << juce::String (val ("limCeiling"), 1) << " dBTP"
       << (val ("liveMode") > 0.5f ? "  (Live mode was on: sample-peak limiting)" : "") << "\n"
       << (integrated > -14.0f && val ("limCeiling") > -1.95f
@@ -588,6 +702,7 @@ mb::AutoMatchSettings AutoMatchRunner::currentSettings (juce::String& clipParamI
     auto val = [&st] (const juce::String& id) { return (double) st.getRawParameterValue (id)->load(); };
     mb::AutoMatchSettings s;
     s.targetLufs = val ("targetLufs");
+    s.genre = (int) std::lround (val ("genre"));
     s.ceilingDb = val ("limCeiling");
     s.drive = val ("limGain");
     const auto range = st.getParameterRange ("limGain");

@@ -3,7 +3,9 @@
 #include "Parameters.h"
 #include "Presets.h"
 #include "dsp/AutoMatch.h"
+#include "dsp/ReferencePlayer.h"
 #include "dsp/Streaming.h"
+#include "dsp/TonalTargets.h"
 
 class MasterBlasterProcessor;
 
@@ -93,15 +95,29 @@ public:
     bool loadUserPreset (const juce::File& file);
     juce::String currentPresetName { "Default" };
 
+    // ---- Genre tonal ranges (measured by the user from their own songs) ----
+    // One small text file per genre in the user data folder, shared by every session.
+    static juce::File tonalRangeFile (int genre);
+    static mb::tonal::Profile loadTonalRange (int genre);
+    static bool saveTonalRange (int genre, const mb::tonal::Profile&, const juce::StringArray& songNames);
+    static juce::StringArray tonalRangeSongs (int genre);
+
     // ---- A/B/C/D snapshots ---------------------------------------------
     // Selecting a slot stores the current settings in the active slot and
     // recalls the selected one. An empty slot starts as a copy of the current settings.
     void selectSnapshot (int slot);
     int getActiveSnapshot() const { return activeSnapshot; }
     bool snapshotUsed (int slot) const { return snapshots[(size_t) slot].isValid(); }
+    // Fills A/B/C/D with Balanced (the current settings) / Gentle / Loud / Warm and makes A active.
+    // The live settings don't change; B, C and D are overwritten (the editor asks first if they're in use).
+    void fillStartingPoints();
+    juce::String snapshotLabel (int slot) const { return snapshotLabels[(size_t) slot]; }
 
     // ---- Listen: hear only what one effect (chain slot) changes; -1 = off ----
     std::atomic<int> listenSlot { -1 };
+    // Band audition while Alt-dragging an EQ frequency knob (monitoring only; 0 Hz = off).
+    std::atomic<float> auditionHz { 0.0f }, auditionQ { 0.7071f };
+    std::atomic<int> auditionKind { 0 };
 
     // ---- Loudness report ----------------------------------------------------
     juce::String loudnessReport() const;
@@ -116,6 +132,19 @@ public:
     // like the buttons above: never saved in the session or presets, not automatable.
     std::atomic<int> preview { mb::streaming::off };
     std::atomic<float> previewGainDb { 0.0f }; // the gain currently aimed at (for the display)
+
+    // Reference playback: hear the loaded reference track at the master's loudness (monitoring
+    // only, after the meters and the analyzer; never saved). Message thread: setReference /
+    // clearReference, and collectReferenceGarbage() from a timer.
+    std::atomic<bool> referenceOn { false };
+    void setReference (std::unique_ptr<mb::ReferenceTrack> t) { referenceSlot.publish (std::move (t)); referenceSlot.collectGarbage(); }
+    void clearReference() { referenceOn = false; referenceSlot.clear(); referenceSlot.collectGarbage(); referenceCurve.clear(); referenceName.clear(); }
+    // The Analyzer's curve for the loaded reference, kept here (message thread only) so a reopened editor shows it again.
+    std::vector<float> referenceCurve;
+    juce::String referenceName;
+    bool hasReference() const noexcept { return referenceSlot.hasTrack(); }
+    void collectReferenceGarbage() { referenceSlot.collectGarbage(); }
+    bool referenceAudible() const noexcept { return referenceAudibleFlag.load (std::memory_order_relaxed); }
 
     // Loudness history for the graph: one short-term and one momentary value per 100 ms, last 60 s.
     static constexpr int historySize = 600;
@@ -139,7 +168,12 @@ public:
         std::atomic<float> inPeak { -150.0f }, outPeak { -150.0f }, truePeakMax { -150.0f };
         std::atomic<float> compGr { 0.0f }, limGr { 0.0f }, bandGr[3] { { 0.0f }, { 0.0f }, { 0.0f } };
         std::atomic<float> dynGr[2] { { 0.0f }, { 0.0f } }, autoMakeup { 0.0f }, matchGain { 0.0f };
-        std::atomic<float> clip { 0.0f }, loudnessRange { 0.0f }, momentaryMax { -150.0f }, shortTermMax { -150.0f }, measuredSeconds { 0.0f };
+        std::atomic<float> clip { 0.0f }, loudnessRange { 0.0f }, momentaryMax { -150.0f }, shortTermMax { -150.0f }, measuredSeconds { 0.0f },
+                          psr { 0.0f }, psrMin { 0.0f }, crest { 0.0f };
+        std::atomic<bool> psrValid { false };
+        std::atomic<float> lowSubDb { 0.0f }, lowUpperDb { 0.0f };
+        std::atomic<bool> lowValid { false };
+        std::array<std::atomic<float>, 3> limBandGr {};
         std::atomic<float> momentary { -150.0f }, shortTerm { -150.0f }, integrated { -150.0f }, correlation { 1.0f };
     } meters;
 
@@ -167,6 +201,7 @@ private:
 
     int currentProgram = 0;
     std::array<juce::ValueTree, 4> snapshots;
+    std::array<juce::String, 4> snapshotLabels;
     int activeSnapshot = 0;
     std::vector<float> analyzerRing = std::vector<float> ((size_t) analyzerSize, 0.0f);
     std::atomic<uint32_t> analyzerWrite { 0 };
@@ -175,6 +210,9 @@ private:
     std::vector<float> scopeL = std::vector<float> ((size_t) scopeSize, 0.0f), scopeR = std::vector<float> ((size_t) scopeSize, 0.0f);
     std::atomic<uint32_t> scopeWrite { 0 };
     long long lastLoudnessBlock = 0;
+    mb::ReferenceSlot referenceSlot;
+    mb::ReferencePlayer refPlayer;
+    std::atomic<bool> referenceAudibleFlag { false };
     double previewHeldDb = 0.0; // last preview gain from a valid measurement (kept across a meter Reset)
     int previewHeldPlatform = 0;
 
